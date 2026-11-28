@@ -59,8 +59,8 @@ impl Default for AppConfig {
             run_on_startup: false,
             run_as_admin: false,
             monitor_groups: HashMap::new(),
-            middle_drag_enabled: false,
-            alt_drag_follow_neighbors: false,
+            middle_drag_enabled: true,
+            alt_drag_follow_neighbors: true,
             drag_snap_to_work_area: true,
             drag_resize_across_monitors: true,
             // v0.2 新規
@@ -244,8 +244,8 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("config.json");
         let config = AppConfig {
-            middle_drag_enabled: true,
-            alt_drag_follow_neighbors: true,
+            middle_drag_enabled: false,
+            alt_drag_follow_neighbors: false,
             drag_resize_across_monitors: false,
             monitor_order: vec!["fixture-monitor".into()],
             ..AppConfig::default()
@@ -255,7 +255,19 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
         assert_eq!(serde_json::to_value(reloaded).unwrap(), serde_json::to_value(config).unwrap());
-        assert!(!load_config_at(&path).middle_drag_enabled);
+        let default = load_config_at(&path);
+        assert!(default.middle_drag_enabled && default.alt_drag_follow_neighbors);
+    }
+
+    #[test]
+    fn drag_settings_default_to_enabled_for_missing_fields() {
+        for content in [
+            "{}",
+            r#"{"rule_schema_version":1,"alt_drag_enabled":true,"alt_drag_follow_neighbors":true}"#,
+        ] {
+            let (config, _) = parse_config_json(content).unwrap();
+            assert!(config.middle_drag_enabled && config.alt_drag_follow_neighbors);
+        }
     }
 
     // ---------------------------------------------------------

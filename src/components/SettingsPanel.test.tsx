@@ -22,7 +22,7 @@ beforeEach(() => {
     });
 });
 
-it("中ドラッグを有効にすると追従とスナップを個別に設定できる", async () => {
+it("既定で中ドラッグと追従がオンで、追従とスナップを個別に変更できる", async () => {
     function Fixture() {
         const [config, setConfig] = useState(createConfig());
         return <SettingsPanel config={config} isAdmin onChange={setConfig}
@@ -34,15 +34,17 @@ it("中ドラッグを有効にすると追従とスナップを個別に設定�
     const follow = screen.getByRole("switch", { name: "隣接ウィンドウを吸着して一緒に移動" });
     const snap = screen.getByRole("switch", { name: "ドラッグ時に作業領域の端へ吸着" });
     const resize = screen.getByRole("switch", { name: "解像度の異なるモニターでサイズを調整" });
-    expect(follow).toBeDisabled();
-    expect(screen.queryByRole("switch", { name: /Alt＋左ドラッグ/ })).not.toBeInTheDocument();
-    fireEvent.click(middle);
-    fireEvent.click(follow);
+    expect(middle).toBeChecked();
     expect(follow).toBeChecked();
+    expect(screen.queryByRole("switch", { name: /Alt＋左ドラッグ/ })).not.toBeInTheDocument();
+    fireEvent.click(follow);
+    expect(follow).not.toBeChecked();
     fireEvent.click(middle);
     expect(follow).toBeDisabled();
     fireEvent.click(middle);
     await waitFor(() => expect(follow).toBeEnabled());
+    expect(follow).not.toBeChecked();
+    fireEvent.click(follow);
     expect(follow).toBeChecked();
     expect(snap).toBeChecked();
     expect(resize).toBeChecked();
@@ -91,7 +93,7 @@ it("設定画面から昇格・入出力・初期化を適切なコマンドへ�
     const onChange = vi.fn();
     const onReset = vi.fn();
     const dialog = vi.fn(async () => true);
-    const saved = createConfig({ middle_drag_enabled: true });
+    const saved = createConfig({ middle_drag_enabled: false });
     vi.mocked(save).mockResolvedValue("fixture-export.json");
     vi.mocked(open).mockResolvedValue("fixture-import.json");
     vi.mocked(invoke).mockImplementation(async (command) => {

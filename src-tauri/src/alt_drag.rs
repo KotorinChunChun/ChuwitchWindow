@@ -764,10 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_is_opt_in_and_windows_accepts_the_mouse_hook() {
-        let config: AppConfig = serde_json::from_str("{}").unwrap();
-        assert!(!config.middle_drag_enabled && !config.alt_drag_follow_neighbors);
-        assert!(config.drag_snap_to_work_area && config.drag_resize_across_monitors);
+    fn windows_accepts_the_mouse_hook() {
         let hook = install_hook().expect("Windowsのマウスフックを登録");
         unsafe { UnhookWindowsHookEx(hook) }.expect("試験フックを解除");
     }
