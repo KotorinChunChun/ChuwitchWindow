@@ -13,6 +13,8 @@ ChuwitchWindow を配布するときはこの手順に従う。ビルド、配�
 
 ## バージョン更新
 
+KotorinToys対応のセットアップは、フロントエンドのビルド後に `cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --release` で実行ファイルを作成し、検証済みのInno Setupコンパイラーを指定して `dev/scripts/package-release-ChuwitchWindow-managed.ps1` で生成する。出力先には対象版の `dev/history/vX.Y.Z/logs/<実行識別子>/` 内の未作成フォルダーを指定する。公開する資産はセットアップ、製品別配布台帳、SHA-256一覧の3点とする。
+
 次の 3 ファイルのバージョンを同じ値へ更新する。
 
 1. `package.json`

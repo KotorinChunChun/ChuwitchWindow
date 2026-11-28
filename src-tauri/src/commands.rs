@@ -36,11 +36,26 @@ pub fn js_debug_log(message: String) {
 }
 
 #[tauri::command]
-pub fn open_url(url: String) {
-    // WindowsでURLを開く標準的な方法 (startコマンド)
-    let _ = std::process::Command::new("cmd")
-        .args(&["/C", "start", &url])
-        .spawn();
+pub fn open_url(url: String) -> Result<(), String> {
+    const REPOSITORY: &str = "https://github.com/KotorinChunChun/ChuwitchWindow";
+    let parsed = tauri::Url::parse(&url).map_err(|error| error.to_string())?;
+    if parsed.as_str() != REPOSITORY && parsed.as_str() != format!("{REPOSITORY}/releases") {
+        return Err("ChuwitchWindowの公式リンクだけを開けます。".into());
+    }
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let target: Vec<u16> = parsed.as_str().encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(HWND::default(), w!("open"), PCWSTR(target.as_ptr()),
+            PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if result.0 <= 32 {
+        return Err(format!("既定のブラウザーを開けませんでした（{}）。", result.0));
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -6,8 +6,7 @@ pub fn setup_logger() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let proj_dirs = ProjectDirs::from("com", "kotorichun", "chuwitchwindow")?;
     let log_dir = proj_dirs.data_local_dir().join("logs");
     
-    // 起動時に既存のログをクリーンアップする
-    let _ = fs::remove_dir_all(&log_dir);
+    // 更新後や第2インスタンスの起動でも、既存ログを保持する。
     fs::create_dir_all(&log_dir).ok()?;
 
     let file_appender = tracing_appender::rolling::daily(&log_dir, "chuwitchwindow.log");

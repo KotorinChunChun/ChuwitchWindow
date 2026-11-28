@@ -30,24 +30,14 @@ ChuwitchWindowは、複数のモニターでウィンドウの配置を入れ替
 
 ## 対応環境
 
-- **OS**: Windows 10 / 11
-- **必要要件**: 特になし（単体 `.exe` で動作）
+- KotorinToysからの正式導入は Windows 11 x64 向けです。
+- 設定画面には Microsoft Edge WebView2 Runtime が必要です。
 
 ## インストール
 
-アプリの一覧へインストールしたくない方／できない方のために、EXEのZIP版とインストール版を用意しています。
+KotorinToysの一覧でChuwitchWindowを選び、「インストール」を押します。導入が完了したら「起動 / 設定を開く」を押します。
 
-### 軽く試してみたい方
-
-1. [Releases](https://github.com/KotorinChunChun/ChuwitchWindow/releases) のAssetsから `*.zip` をダウンロード
-2. `*.zip` を解凍して `ChuwitchWindow.exe` ファイルを直接実行
-
-### 本格的に利用したい方（スタートアップに登録したい方はこちらを推奨）
-
-1. [Releases](https://github.com/KotorinChunChun/ChuwitchWindow/releases) のAssetsから `*.setup.exe` をダウンロード
-2. `*.setup.exe` を実行してインストール
-   - スタートメニューやデスクトップにショートカットが作成されます。
-   - Windowsの【設定】の【アプリ】の【インストールされているアプリ】からアンインストールが可能です。
+単体で導入する場合は、[Releases](https://github.com/KotorinChunChun/ChuwitchWindow/releases) のAssetsから `ChuwitchWindow-0.2.2-setup.exe` をダウンロードして実行します。旧版を使用中の場合は、先に通知領域の「終了」で停止してください。旧セットアップで導入したプログラムと、KotorinToys対応版は、Windowsのアプリ一覧で別々に扱います。
 
 ## 使い方
 
@@ -116,7 +106,7 @@ ChuwitchWindow --arrange=grid
 - **除外リスト**【v0.2】: 「Discord」や「OBS」など、常に移動対象から外すアプリをプロセス名・ウィンドウ状態・ワイルドカード等の条件で登録します。
 - **アプリについて**: バージョン情報や公開場所(GitHub)へのリンクを確認できます。設定ファイルのインポート/エクスポートとPATH登録は「設定・常駐」で行います。
 
-設定は `%APPDATA%\com.kotorichun\chuwitchwindow\config.json` に自動保存されます。
+設定は `%APPDATA%\kotorichun\chuwitchwindow\config\config.json` に自動保存されます。
 
 ### モニタ構成
 
@@ -141,7 +131,7 @@ ChuwitchWindow --arrange=grid
 
 ## 画面で見る使い方
 
-以下は0.2.1の画面です。説明用の2画面構成と隔離設定で撮影しており、実際のウィンドウ移動は行っていません。
+以下はv0.2.2の開発中に撮影した画面です。説明用の2画面構成と隔離設定を使っています。
 
 ### 1. モニターの配置を確認する
 
@@ -172,6 +162,12 @@ ChuwitchWindow --arrange=grid
 「除外リスト」でプロセス名やタイトルなどの条件を指定します。条件式ツリー・入力欄・JSON欄が収まらない場合は横方向にもスクロールできます。
 
 ![除外ルールの条件式ツリーと編集欄](docs/images/readme/05-exclusions.png)
+
+## 使用言語とライブラリ
+
+- 使用言語はRust、TypeScriptです。
+- TauriとReact（画面）、global-hotkey（ショートカット）、windows・windows-sys（ウィンドウの操作）、Framer Motion（画面のアニメーション）。
+- 依存定義と資料 [Rustの依存定義](src-tauri/Cargo.toml)・[画面側の依存定義](package.json)
 
 ## 利用条件
 

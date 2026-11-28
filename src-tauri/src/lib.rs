@@ -222,12 +222,7 @@ pub fn run() {
             alt_drag::init(&config::load_config());
             tray::setup_tray(app.handle())?;
 
-            if hidden_launch(&args) {
-                // 自動起動・非表示時はメインウィンドウを破棄してメモリ削減
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.close();
-                }
-            } else {
+            if !hidden_launch(&args) {
                 open_main_window(app.handle())?;
             }
             // 管理窓口の失敗で単体利用を妨げず、親には準備完了を返さない。

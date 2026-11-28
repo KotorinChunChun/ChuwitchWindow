@@ -8,7 +8,7 @@
 
 ## 設定ファイルはどこか
 
-`%APPDATA%\kotorichun\chuwitchwindow\config.json` です（`com.kotorichun\...` ではありません）。
+`%APPDATA%\kotorichun\chuwitchwindow\config\config.json` です。
 
 ## CLI で巡回シフトや入れ替えを実行するには
 
