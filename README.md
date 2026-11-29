@@ -37,7 +37,7 @@ ChuwitchWindowは、複数のモニターでウィンドウの配置を入れ替
 
 KotorinToysの一覧でChuwitchWindowを選び、「インストール」を押します。導入が完了したら「起動 / 設定を開く」を押します。
 
-単体で導入する場合は、[Releases](https://github.com/KotorinChunChun/ChuwitchWindow/releases) のAssetsから `ChuwitchWindow-0.2.2-setup.exe` をダウンロードして実行します。旧版を使用中の場合は、先に通知領域の「終了」で停止してください。旧セットアップで導入したプログラムと、KotorinToys対応版は、Windowsのアプリ一覧で別々に扱います。
+単体で導入する場合は、[Releases](https://github.com/KotorinChunChun/ChuwitchWindow/releases) のAssetsから `ChuwitchWindow-0.2.3-setup.exe` をダウンロードして実行します。旧版を使用中の場合は、先に通知領域の「終了」で停止してください。v0.2.1までのNSIS版とKotorinToys対応版は、Windowsのアプリ一覧で別々に扱われます。
 
 ## 使い方
 

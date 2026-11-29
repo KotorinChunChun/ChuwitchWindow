@@ -53,9 +53,9 @@ Release ビルド済みの `chuwitchwindow.exe` と `README.md` を一時ディ�
 
 ## 外部公開
 
-ユーザーが公開を明示した場合だけ、検証済みの ZIP と NSIS インストーラを GitHub Releases へ登録する。タグは `vMAJOR.MINOR.PATCH` とする。生成またはアップロードの一部が失敗した場合、全体を成功扱いにしない。
+ユーザーが公開を明示した場合、KotorinToys対応版は検証済みのInnoセットアップ、製品別配布台帳、SHA-256一覧をGitHub Releasesへ登録する。タグは `vMAJOR.MINOR.PATCH` とする。公開後はKotorinToysの配布一覧へ反映し、公開元からの取得と照合を確認する。生成またはアップロードの一部が失敗した場合、全体を成功扱いにしない。
 
-公開用スクリプト `dev/scripts/publish-release-ChuwitchWindow-all.ps1` は、Release ビルド、ZIP / NSIS 配布物生成、GitHub 公開の順に実行する。公開前の確認に `y` と回答した場合だけ続行し、成果物生成または公開に失敗した場合は非 0 で終了する。この適用確認では実行しない。
+ZIPとNSISによる従来の配布には `dev/scripts/publish-release-ChuwitchWindow-all.ps1` を使う。Releaseビルド、ZIPとNSISの生成、GitHub公開の順に実行する。公開前の確認に `y` と回答した場合だけ続行し、成果物生成または公開に失敗した場合は非0で終了する。
 
 ```powershell
 pwsh -File .\dev\scripts\publish-release-ChuwitchWindow-all.ps1
