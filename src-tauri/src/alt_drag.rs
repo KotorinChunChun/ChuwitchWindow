@@ -25,7 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetAncestor, GetMessageW, GetShellWindow, GetWindowLongW, GetWindowRect,
+    CallNextHookEx, GetAncestor, GetClassNameW, GetMessageW, GetShellWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
     SendMessageTimeoutW, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
     GA_ROOT, GWL_STYLE, HHOOK, HTCAPTION, HWND_TOP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
@@ -71,7 +71,7 @@ impl WindowKey {
 
 enum Work {
     Drag(Arc<Gesture>),
-    TitleClick { target: WindowKey, point: POINT },
+    TitleClick { target: WindowKey, hit: isize, point: POINT },
 }
 
 thread_local! {
@@ -115,10 +115,10 @@ pub fn init(config: &AppConfig) {
                     }
                     run_gesture(&gesture, &mut groups);
                 }
-                Work::TitleClick { target, point } => {
+                Work::TitleClick { target, hit, point } => {
                     if ENABLED.load(Ordering::Acquire) & FOLLOW_NEIGHBORS != 0
                         && groups.iter().any(|group| group.contains(&target))
-                        && is_title_bar(HWND(target.hwnd), point, 75)
+                        && is_drag_caption(HWND(target.hwnd), HWND(hit), point, 75)
                     {
                         raise_group(&groups, target);
                     }
@@ -195,35 +195,33 @@ fn start_mouse_action(message: u32, point: POINT) -> Option<Arc<Gesture>> {
         return None;
     }
     let enabled = ENABLED.load(Ordering::Acquire);
-    if message == WM_LBUTTONDOWN && enabled & FOLLOW_NEIGHBORS != 0 && unmodified() {
-        let hwnd = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-        let pid = window_pid(hwnd);
-        if pid != 0 && pid != std::process::id() {
-            send_work(Work::TitleClick {
-                target: WindowKey { hwnd: hwnd.0, pid },
-                point,
-            });
-        }
-    }
-    if message != WM_MBUTTONDOWN || enabled & MIDDLE_DRAG == 0 || !unmodified() {
+    let required = if message == WM_LBUTTONDOWN { FOLLOW_NEIGHBORS } else { MIDDLE_DRAG };
+    if enabled & required == 0 || !unmodified() {
         return None;
     }
-    let hwnd = unsafe { WindowFromPoint(point) };
+    let hit = unsafe { WindowFromPoint(point) };
+    let hwnd = unsafe { GetAncestor(hit, GA_ROOT) };
     let pid = window_pid(hwnd);
-    if pid == std::process::id() || hwnd == unsafe { GetShellWindow() } {
+    if pid == 0 || pid == std::process::id() || hwnd == unsafe { GetShellWindow() } {
         return None;
     }
-    let gesture = title_gesture(hwnd, pid, point)?;
+    if message == WM_LBUTTONDOWN {
+        send_work(Work::TitleClick {
+            target: WindowKey { hwnd: hwnd.0, pid },
+            hit: hit.0,
+            point,
+        });
+        return None;
+    }
+    let gesture = title_gesture(hwnd, hit, pid, point)?;
     send_work(Work::Drag(gesture.clone())).then_some(gesture)
 }
 
-fn title_gesture(hwnd: HWND, pid: u32, point: POINT) -> Option<Arc<Gesture>> {
-    if pid == 0
-        || hwnd != unsafe { GetAncestor(hwnd, GA_ROOT) }
-        || !normal_window(hwnd)
+fn title_gesture(hwnd: HWND, hit: HWND, pid: u32, point: POINT) -> Option<Arc<Gesture>> {
+    if !normal_window(hwnd)
         || unsafe { GetWindowTextLengthW(hwnd) } == 0
         || pin::is_pinned(hwnd.0)
-        || !is_title_bar(hwnd, point, TITLE_HIT_TIMEOUT_MS)
+        || !is_drag_caption(hwnd, hit, point, TITLE_HIT_TIMEOUT_MS)
     {
         return None;
     }
@@ -438,6 +436,25 @@ fn remember_group(groups: &mut Vec<Vec<WindowKey>>, members: Vec<WindowKey>) {
     if members.len() > 1 {
         groups.push(members);
     }
+}
+
+fn is_drag_caption(root: HWND, hit: HWND, point: POINT, timeout_ms: u32) -> bool {
+    // Windows 11のエクスプローラーは、タブ横のタイトルバーを子ウィンドウで実装する。
+    // タブや内容領域に中ボタンを渡すため、対象のクラスとHTCAPTIONを両方照合する。
+    if hit != root
+        && (!has_window_class(hit, "TITLE_BAR_SCAFFOLDING_WINDOW_CLASS")
+            || !has_window_class(root, "CabinetWClass")
+            || unsafe { GetAncestor(hit, GA_ROOT) } != root)
+    {
+        return false;
+    }
+    is_title_bar(hit, point, timeout_ms)
+}
+
+fn has_window_class(hwnd: HWND, expected: &str) -> bool {
+    let mut name = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
+    name[..len].iter().copied().eq(expected.encode_utf16())
 }
 
 fn is_title_bar(hwnd: HWND, point: POINT, timeout_ms: u32) -> bool {
@@ -659,7 +676,7 @@ mod tests {
         for message in [WM_MBUTTONDOWN, WM_MBUTTONUP] {
             let handled = record_mouse_with(message, content, || {
                 (message == WM_MBUTTONDOWN)
-                    .then(|| title_gesture(lead.0, pid, content))
+                    .then(|| title_gesture(lead.0, lead.0, pid, content))
                     .flatten()
             });
             assert!(!handled);
@@ -674,7 +691,7 @@ mod tests {
             x: client_origin.x,
             y: client_origin.y - 6,
         };
-        let gesture = title_gesture(lead.0, pid, title).unwrap();
+        let gesture = title_gesture(lead.0, lead.0, pid, title).unwrap();
         assert!(record_mouse_with(WM_MBUTTONDOWN, title, || Some(
             gesture.clone()
         )));
@@ -831,6 +848,80 @@ mod tests {
             DestroyWindow(hwnd).unwrap();
             UnregisterClassW(name, instance).unwrap();
             assert_eq!(hits, (true, false));
+        }
+    }
+
+    #[test]
+    fn explorer_caption_child_moves_the_parent_and_excludes_controls() {
+        use crate::test_support::TestWindow;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, RegisterClassW, UnregisterClassW,
+            HMENU, HTCLIENT, HTMAXBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+            WS_CHILD, WS_VISIBLE,
+        };
+
+        unsafe extern "system" fn hit_test(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_NCHITTEST {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let x = i32::from(lparam.0 as i16) - rect.left;
+                    let hit = match x {
+                        0..=49 => HTCLIENT,
+                        50..=249 => HTCAPTION,
+                        _ => HTMAXBUTTON,
+                    };
+                    return LRESULT(hit as isize);
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+
+        let cabinet = w!("CabinetWClass");
+        let scaffold = w!("TITLE_BAR_SCAFFOLDING_WINDOW_CLASS");
+        let control = w!("ChuwitchWindowExplorerControlTest");
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
+        for name in [cabinet, scaffold, control] {
+            assert_ne!(unsafe {
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(hit_test),
+                    hInstance: instance,
+                    lpszClassName: name,
+                    ..Default::default()
+                })
+            }, 0);
+        }
+        {
+            let create = |name: PCWSTR, parent: HWND, style: WINDOW_STYLE, x, y| {
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0), name, name, style, x, y, 400, 260,
+                        parent, HMENU::default(), instance, None,
+                    )
+                };
+                assert_ne!(hwnd.0, 0);
+                TestWindow(hwnd)
+            };
+            let root = create(cabinet, HWND::default(), WS_OVERLAPPEDWINDOW, -16000, -16000);
+            unsafe { ShowWindow(root.0, SW_SHOWNOACTIVATE) };
+            let caption = create(scaffold, root.0, WS_CHILD | WS_VISIBLE, 0, 0);
+            let tab = create(control, root.0, WS_CHILD | WS_VISIBLE, 0, 0);
+            let mut bounds = RECT::default();
+            unsafe { GetWindowRect(caption.0, &mut bounds) }.unwrap();
+            let point = |x| POINT { x: bounds.left + x, y: bounds.top + 10 };
+            let gesture = title_gesture(root.0, caption.0, window_pid(root.0), point(150)).unwrap();
+            assert_eq!(gesture.target.hwnd, root.0.0);
+            assert!(!is_drag_caption(root.0, caption.0, point(10), TITLE_HIT_TIMEOUT_MS));
+            assert!(!is_drag_caption(root.0, caption.0, point(290), TITLE_HIT_TIMEOUT_MS));
+            assert!(!is_drag_caption(root.0, tab.0, point(150), TITLE_HIT_TIMEOUT_MS));
+        }
+        for name in [cabinet, scaffold, control] {
+            unsafe { UnregisterClassW(name, instance) }.unwrap();
         }
     }
 
