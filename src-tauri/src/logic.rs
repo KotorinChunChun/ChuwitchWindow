@@ -1,9 +1,11 @@
 use crate::{
+    action::Action,
     history::{HistoryState, MoveAction},
     monitor::{get_all_monitors, MonitorInfo},
+    placement_preview::PlacementPlan,
     window::{get_target_windows, move_windows, WindowInfo},
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use tauri::Manager;
 
 fn sort_rotation_monitors(monitors: &mut [MonitorInfo], order: &[String]) {
@@ -24,13 +26,16 @@ fn select_movable_windows(
     windows: Vec<WindowInfo>,
     rules: &crate::rule::RuleNode,
     is_pinned: impl Fn(isize) -> bool,
+    report: &mut PlacementPlan,
 ) -> Vec<WindowInfo> {
     windows.into_iter().filter(|window| {
         if is_pinned(window.hwnd) {
+            report.skip(window, "pinned");
             tracing::info!("Excluded by Pin: {} ({})", window.title, window.hwnd);
             return false;
         }
         if crate::rule::is_excluded(window, rules) {
+            report.skip(window, "excludedRule");
             tracing::info!("Excluded by Rule: {} ({})", window.title, window.hwnd);
             return false;
         }
@@ -43,6 +48,9 @@ pub fn group_windows_by_monitor(
     windows: &[WindowInfo],
     monitors: &[MonitorInfo]
 ) -> Vec<Vec<WindowInfo>> {
+    if monitors.is_empty() {
+        return Vec::new();
+    }
     let mut windows_by_monitor: Vec<Vec<WindowInfo>> = vec![Vec::new(); monitors.len()];
     
     for win in windows.iter() {
@@ -75,7 +83,7 @@ fn rotate_routes(
     groups: Option<&HashMap<String, u8>>,
     clockwise: bool,
 ) -> Vec<(usize, usize)> {
-    let mut cycles = HashMap::<u8, Vec<usize>>::new();
+    let mut cycles = BTreeMap::<u8, Vec<usize>>::new();
     for (index, monitor) in monitors.iter().enumerate() {
         let group = groups.and_then(|groups| groups.get(&monitor.name)).copied().unwrap_or(0);
         cycles.entry(group).or_default().push(index);
@@ -118,33 +126,109 @@ fn move_between(
 
 // --- App Logic ---
 
-pub fn handle_rotate(app: &tauri::AppHandle, clockwise: bool) {
-    tracing::info!("Exec [handle_rotate]: clockwise={}", clockwise);
-    let mut monitors = get_all_monitors();
+pub(crate) struct MonitorMovementPlan {
+    monitors: Vec<MonitorInfo>,
+    windows: Vec<Vec<WindowInfo>>,
+    routes: Vec<(usize, usize)>,
+    report: PlacementPlan,
+}
+
+impl MonitorMovementPlan {
+    pub fn preview(mut self) -> PlacementPlan {
+        for (source, destination) in self.routes {
+            let target = &self.monitors[destination];
+            for window in self.windows[source].iter().rev() {
+                let (x, y, width, height) =
+                    crate::window::calculate_target_rect(window, &self.monitors[source], target);
+                self.report.move_to(window, target.display_number, crate::monitor::MonitorRect {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                });
+            }
+        }
+        self.report
+    }
+
+    fn apply(self, history: &HistoryState) {
+        let actions = self.routes.iter().flat_map(|(source, _)| {
+            self.windows[*source].iter().map(|window| {
+                MoveAction::new(window.hwnd, window.rect.clone(), window.rect.clone())
+            })
+        }).collect();
+        move_between(&self.windows, &self.monitors, self.routes);
+        history.push(actions);
+    }
+}
+
+pub(crate) fn plan_monitor_movement(
+    action: Action,
+    windows: Vec<WindowInfo>,
+    mut monitors: Vec<MonitorInfo>,
+    active: Option<usize>,
+    config: &crate::config::AppConfig,
+    pinned: impl Fn(isize) -> bool,
+) -> MonitorMovementPlan {
+    let mut report = PlacementPlan::default();
+    let routes = if monitors.len() < 2 { Vec::new() } else {
+        match action {
+            Action::Rotate { clockwise } => {
+                sort_rotation_monitors(&mut monitors, &config.monitor_order);
+                let groups = config.swap_within_groups.then_some(&config.monitor_groups);
+                rotate_routes(&monitors, groups, clockwise)
+            }
+            Action::Swap { target } => {
+                monitors.sort_by_key(|monitor| monitor.monitor_area.left);
+                swap_pair(&monitors, config.primary_monitor_id.as_deref(), target)
+                    .map(|(primary, target)| vec![(primary, target), (target, primary)])
+                    .unwrap_or_default()
+            }
+            Action::Escape => active.and_then(|source| {
+                escape_destination(&monitors, source).map(|target| vec![(source, target)])
+            }).unwrap_or_default(),
+            Action::Gather => active.map(|target| gather_routes(monitors.len(), target).collect())
+                .unwrap_or_default(),
+            _ => unreachable!("モニター間移動の操作が必要です"),
+        }
+    };
+
+    let rules = crate::rule::parse_rules(&config.exclusion_rules);
+    let selected = select_movable_windows(windows, &rules, pinned, &mut report);
+    let by_monitor = group_windows_by_monitor(&selected, &monitors);
     if monitors.is_empty() {
-        return;
+        for window in &selected { report.skip(window, "noDestination"); }
     }
+    for (source, windows) in by_monitor.iter().enumerate() {
+        if !routes.iter().any(|(candidate, _)| *candidate == source) {
+            for window in windows { report.skip(window, "outsideOperation"); }
+        }
+    }
+    MonitorMovementPlan { monitors, windows: by_monitor, routes, report }
+}
+
+fn run_movement(app: &tauri::AppHandle, action: Action) {
+    let monitors = get_all_monitors();
+    let active = crate::monitor::get_active_monitor_index(&monitors);
     let config = crate::config::load_config();
-    let parsed_rules = crate::rule::parse_rules(&config.exclusion_rules);
-    
-    sort_rotation_monitors(&mut monitors, &config.monitor_order);
-    let windows = select_movable_windows(get_target_windows(), &parsed_rules, crate::pin::is_pinned);
-    if windows.is_empty() {
-        return;
-    }
+    let plan = plan_monitor_movement(action, get_target_windows(), monitors, active, &config, crate::pin::is_pinned);
+    plan.apply(&app.state::<HistoryState>());
+}
 
-    let history_state = app.state::<HistoryState>();
-    let mut actions = Vec::new();
+pub fn handle_rotate(app: &tauri::AppHandle, clockwise: bool) {
+    run_movement(app, Action::Rotate { clockwise });
+}
 
-    for win in windows.iter() {
-        actions.push(MoveAction::new(win.hwnd, win.rect.clone(), win.rect.clone()));
-    }
-    history_state.push(actions);
+pub fn handle_swap_target(app: &tauri::AppHandle, target: u32) {
+    run_movement(app, Action::Swap { target });
+}
 
-    let windows_by_monitor = group_windows_by_monitor(&windows, &monitors);
-    
-    let groups = config.swap_within_groups.then_some(&config.monitor_groups);
-    move_between(&windows_by_monitor, &monitors, rotate_routes(&monitors, groups, clockwise));
+pub fn handle_escape(app: &tauri::AppHandle) {
+    run_movement(app, Action::Escape);
+}
+
+pub fn handle_gather(app: &tauri::AppHandle) {
+    run_movement(app, Action::Gather);
 }
 
 pub fn handle_undo(app: &tauri::AppHandle) {
@@ -161,108 +245,43 @@ pub(crate) fn restore_last_move(history_state: &HistoryState) {
     }
 }
 
-pub fn handle_swap_target(app: &tauri::AppHandle, target_num: u32) {
-    tracing::info!("Exec [handle_swap_target]: target_num={}", target_num);
-    let config = crate::config::load_config();
-    let mut monitors = get_all_monitors();
-    if monitors.len() < 2 {
-        return;
-    }
-    monitors.sort_by_key(|m| m.monitor_area.left);
-
-    let Some((primary_idx, target_idx)) = swap_pair(&monitors, config.primary_monitor_id.as_deref(), target_num) else {
-        return;
-    };
-    let parsed_rules = crate::rule::parse_rules(&config.exclusion_rules);
-
-    let windows = select_movable_windows(get_target_windows(), &parsed_rules, crate::pin::is_pinned);
-    if windows.is_empty() {
-        return;
-    }
-
-    let history_state = app.state::<HistoryState>();
-    let mut actions = Vec::new();
-    for win in windows.iter() {
-        actions.push(MoveAction::new(win.hwnd, win.rect.clone(), win.rect.clone()));
-    }
-    history_state.push(actions);
-
-    let windows_by_monitor = group_windows_by_monitor(&windows, &monitors);
-
-    move_between(&windows_by_monitor, &monitors, [(primary_idx, target_idx), (target_idx, primary_idx)]);
-}
-
-
-
-pub fn handle_escape(app: &tauri::AppHandle) {
-    tracing::info!("Exec [handle_escape]");
-    let monitors = get_all_monitors();
-    if monitors.len() < 2 { return; }
-    
-    let config = crate::config::load_config();
-    let active_idx = match crate::monitor::get_active_monitor_index(&monitors) {
-        Some(idx) => idx,
-        None => return,
-    };
-    
-    // 退避先モニターの決定 (プライマリ優先、自身がプライマリなら他のモニター)
-    let Some(target_idx) = escape_destination(&monitors, active_idx) else { return; };    let parsed_rules = crate::rule::parse_rules(&config.exclusion_rules);
-    
-    let windows: Vec<WindowInfo> = get_target_windows()
-        .into_iter()
-        .filter(|w| !crate::pin::is_pinned(w.hwnd))
-        .filter(|w| !crate::rule::is_excluded(w, &parsed_rules)) // v0.2: ルール除外
-        .collect();
-    if windows.is_empty() { return; }
-        
-    let history_state = app.state::<HistoryState>();
-    let mut actions = Vec::new();
-    for win in windows.iter() {
-        actions.push(MoveAction::new(win.hwnd, win.rect.clone(), win.rect.clone()));
-    }
-    history_state.push(actions);
-    
-    let windows_by_monitor = group_windows_by_monitor(&windows, &monitors);
-    move_between(&windows_by_monitor, &monitors, [(active_idx, target_idx)]);
-}
-
-pub fn handle_gather(app: &tauri::AppHandle) {
-    tracing::info!("Exec [handle_gather]");
-    let monitors = get_all_monitors();
-    if monitors.len() < 2 { return; }
-    
-    let config = crate::config::load_config();
-    let active_idx = match crate::monitor::get_active_monitor_index(&monitors) {
-        Some(idx) => idx,
-        None => return,
-    };
-    
-    let parsed_rules = crate::rule::parse_rules(&config.exclusion_rules);
-    
-    let windows: Vec<WindowInfo> = get_target_windows()
-        .into_iter()
-        .filter(|w| !crate::pin::is_pinned(w.hwnd))
-        .filter(|w| !crate::rule::is_excluded(w, &parsed_rules)) // v0.2: ルール除外
-        .collect();
-    if windows.is_empty() { return; }
-        
-    let history_state = app.state::<HistoryState>();
-    let mut actions = Vec::new();
-    for win in windows.iter() {
-        actions.push(MoveAction::new(win.hwnd, win.rect.clone(), win.rect.clone()));
-    }
-    history_state.push(actions);
-    
-    let windows_by_monitor = group_windows_by_monitor(&windows, &monitors);
-    
-    move_between(&windows_by_monitor, &monitors, gather_routes(monitors.len(), active_idx));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::AppConfig;
     use crate::test_support::{dual_setup, monitor_1920, rect, test_window, WindowBuilder};
+
+    #[test]
+    fn movement_preview_reports_routes_and_exclusion_reasons() {
+        let mut monitors = dual_setup();
+        monitors[1].display_number = 2;
+        let windows = vec![
+            WindowBuilder::new(1).rect(100, 200, 400, 500).build(),
+            WindowBuilder::new(2).rect(2110, 100, 2510, 500).build(),
+            WindowBuilder::new(3).rect(350, 200, 650, 500).build(),
+            WindowBuilder::new(4).rect(2110, 200, 2510, 600).process("blocked.exe").build(),
+        ];
+        let config = AppConfig {
+            exclusion_rules: r#"{"type":"rule","conditions":[{"field":"process_name","operator":"equals","value":"blocked.exe"}]}"#.into(),
+            ..AppConfig::default()
+        };
+        for (action, count, destination) in [
+            (Action::Rotate { clockwise: true }, 2, 2),
+            (Action::Swap { target: 2 }, 2, 2),
+            (Action::Escape, 1, 2),
+            (Action::Gather, 1, 1),
+        ] {
+            let report = plan_monitor_movement(action, windows.clone(), monitors.clone(), Some(0), &config, |id| id == 3)
+                .preview().report("fixture");
+            assert_eq!(report["moveCount"], count);
+            assert_eq!(report["moves"][0]["destinationMonitor"], destination);
+            assert_eq!(report["skipped"][0]["reason"], "pinned");
+            assert_eq!(report["skipped"][1]["reason"], "excludedRule");
+            if count == 1 {
+                assert_eq!(report["skipped"][2]["reason"], "outsideOperation");
+            }
+        }
+    }
 
     #[test]
     fn plans_placement_for_two_sample_displays_without_touching_windows() {
@@ -303,7 +322,7 @@ mod tests {
             WindowBuilder::new(6).rect(0, 20, 640, 700).build(),
         ];
         let rules = crate::rule::parse_rules(&config.exclusion_rules);
-        let selected = select_movable_windows(samples, &rules, |hwnd| hwnd == 4);
+        let selected = select_movable_windows(samples, &rules, |hwnd| hwnd == 4, &mut PlacementPlan::default());
         assert_eq!(selected.iter().map(|window| window.hwnd).collect::<Vec<_>>(), [1, 2, 3, 6]);
         let by_monitor = group_windows_by_monitor(&selected, &monitors);
         let ids = |index: usize| by_monitor[index].iter().map(|window| window.hwnd).collect::<Vec<_>>();

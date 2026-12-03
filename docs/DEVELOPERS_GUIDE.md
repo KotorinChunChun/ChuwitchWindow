@@ -58,6 +58,8 @@ CLIは物理マウス・キーボード、モニター着脱、通知領域の�
 
 ### 2画面の配置計画だけを検証する
 
+製品CLIでは `ChuwitchWindow --dry-run --rotate-cw` や `ChuwitchWindow --dry-run --arrange=grid` で、現在の画面に対する予定をJSONで取得できます。 `moves` には移動先のモニター番号と画面座標、`skipped` には対象外にした理由が入ります。理由は `pinned`（ピン留め）、`excludedRule`（除外ルール）、`outsideOperation`（範囲外）、`fixedSize`（整列時の固定サイズ）、`noDestination`（画面なし）です。無効な指定は終了コード2です。
+
 ChuwitchWindowのディレクトリから、既存のCargo試験をケース名で指定します。2画面と架空の窓IDを使い、通常の `--shift-next`、`--swap=2`、`--arrange=grid` と同じ引数解釈・対象判定・座標計算を通します。アプリの起動、ウィンドウの作成・移動、設定や履歴の読み書きは行いません。
 
 ```powershell

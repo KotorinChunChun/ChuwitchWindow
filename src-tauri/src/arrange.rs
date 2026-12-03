@@ -1,6 +1,7 @@
 use crate::monitor::{MonitorInfo, MonitorRect};
 use crate::window::{WindowInfo};
 use crate::history::{HistoryState, MoveAction};
+use crate::placement_preview::PlacementPlan;
 use tauri::Manager;
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, HWND_TOP};
 use tracing::info;
@@ -79,6 +80,7 @@ fn arrange_windows(app: &tauri::AppHandle, arrange_type: ArrangeType, stored_hmo
         target_monitor,
         &parsed_rules,
         crate::pin::is_pinned,
+        &mut PlacementPlan::default(),
     ) else {
         return;
     };
@@ -91,11 +93,34 @@ fn arrange_windows(app: &tauri::AppHandle, arrange_type: ArrangeType, stored_hmo
         available_area.right, available_area.bottom);
 }
 
+pub(crate) fn preview_arrangement(
+    windows: Vec<WindowInfo>,
+    monitors: &[MonitorInfo],
+    active: Option<usize>,
+    config: &crate::config::AppConfig,
+    kind: ArrangeType,
+    pinned: impl Fn(isize) -> bool,
+) -> PlacementPlan {
+    let mut report = PlacementPlan::default();
+    let Some(monitor) = monitors.get(active.unwrap_or(0)) else {
+        for window in &windows { report.skip(window, "noDestination"); }
+        return report;
+    };
+    let rules = crate::rule::parse_rules(&config.exclusion_rules);
+    if let Some((targets, area)) = plan_arrangement(windows, monitor, &rules, pinned, &mut report) {
+        for (window, rectangle) in targets.iter().zip(calculate_layout(&targets, &area, kind)) {
+            report.move_to(window, monitor.display_number, rectangle);
+        }
+    }
+    report
+}
+
 fn plan_arrangement(
     all_windows: Vec<WindowInfo>,
     target_monitor: &MonitorInfo,
     rules: &crate::rule::RuleNode,
     pinned: impl Fn(isize) -> bool,
+    report: &mut PlacementPlan,
 ) -> Option<(Vec<WindowInfo>, MonitorRect)> {
     // 2. ターゲットモニター上のウィンドウを「固定（障害物）」と「移動対象」に分ける
     let mut obstacles = Vec::new();
@@ -105,6 +130,7 @@ fn plan_arrangement(
         // ターゲットモニター上にあるか？
         let on_target = is_window_on_monitor(&win, target_monitor);
         if !on_target {
+            report.skip(&win, "outsideOperation");
             info!("[arrange]   SKIP (別モニター) hwnd={} \"{}\" rect=({},{})–({},{})",
                 win.hwnd, win.title,
                 win.rect.left, win.rect.top, win.rect.right, win.rect.bottom);
@@ -126,6 +152,7 @@ fn plan_arrangement(
         let is_excluded = crate::rule::is_excluded(&win, rules);
 
         if is_pinned || is_excluded || !is_resizable {
+            report.skip(&win, if is_pinned { "pinned" } else if is_excluded { "excludedRule" } else { "fixedSize" });
             let reason = if is_pinned       { "ピン留め" }
                          else if is_excluded { "除外ルール" }
                          else               { "リサイズ不可" };
@@ -355,18 +382,29 @@ mod tests {
             WindowBuilder::new(5).process("blocked.exe").rect(1920, 940, 3840, 1040).style(resizable).build(),
             WindowBuilder::new(6).rect(1920, 140, 2160, 940).build(),
         ];
-        let rules = crate::rule::parse_rules(r#"{"type":"rule","conditions":[{"field":"process_name","operator":"equals","value":"blocked.exe"}]}"#);
+        let config = crate::config::AppConfig {
+            exclusion_rules: r#"{"type":"rule","conditions":[{"field":"process_name","operator":"equals","value":"blocked.exe"}]}"#.into(),
+            ..crate::config::AppConfig::default()
+        };
+        let rules = crate::rule::parse_rules(&config.exclusion_rules);
         let args = ["chuwitchwindow".into(), "--arrange=grid".into()];
         let actions = parse_cli_actions(&args).unwrap();
         let [Action::ArrangeNow(kind)] = actions.as_slice() else {
             panic!("整列コマンドが不正");
         };
-        let (targets, area) = plan_arrangement(windows, &monitors[1], &rules, |hwnd| hwnd == 4).unwrap();
+        let (targets, area) = plan_arrangement(windows.clone(), &monitors[1], &rules, |hwnd| hwnd == 4, &mut PlacementPlan::default()).unwrap();
         let ids = targets.iter().map(|window| window.hwnd).collect::<Vec<_>>();
         assert_eq!(ids, [3, 1]);
         assert_eq!(area, rect(2160, 140, 3840, 940));
         let placement = calculate_layout(&targets, &area, *kind);
         assert_eq!(placement, [rect(2160, 140, 3000, 940), rect(3000, 140, 3840, 940)]);
+        let report = preview_arrangement(windows, &monitors, Some(1), &config, *kind, |id| id == 4)
+            .report("--arrange=grid");
+        assert_eq!(report["moveCount"], 2);
+        assert_eq!(report["moves"][0]["rectangle"], serde_json::json!(placement[0]));
+        assert_eq!(report["moves"][1]["rectangle"], serde_json::json!(placement[1]));
+        let reasons: Vec<_> = report["skipped"].as_array().unwrap().iter().map(|entry| entry["reason"].as_str().unwrap()).collect();
+        assert_eq!(reasons, ["outsideOperation", "pinned", "excludedRule", "fixedSize"]);
         println!("整列計画（背面から前面） 窓ID {ids:?}、座標 {placement:?}");
     }
 

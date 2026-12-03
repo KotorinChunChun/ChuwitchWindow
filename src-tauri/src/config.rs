@@ -206,12 +206,23 @@ pub fn load_config() -> AppConfig {
     get_config_path().as_deref().map(load_config_at).unwrap_or_default()
 }
 
+pub(crate) fn load_config_read_only() -> AppConfig {
+    ProjectDirs::from("com", "kotorichun", "chuwitchwindow")
+        .as_ref()
+        .map(|dirs| load_config_at_with_migration(&dirs.config_dir().join("config.json"), false))
+        .unwrap_or_default()
+}
+
 fn load_config_at(path: &Path) -> AppConfig {
+    load_config_at_with_migration(path, true)
+}
+
+fn load_config_at_with_migration(path: &Path, migrate_on_disk: bool) -> AppConfig {
     let Some((config, migrated)) = fs::read_to_string(path).ok()
         .and_then(|content| parse_config_json(&content).ok()) else {
         return AppConfig::default();
     };
-    if migrated {
+    if migrated && migrate_on_disk {
         let _ = save_config_at(path, &config);
     }
     config
@@ -237,6 +248,18 @@ fn save_config_at(path: &Path, config: &AppConfig) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_preview_reads_legacy_settings_without_writing_them() {
+        let path = std::env::temp_dir().join(format!("chuwitch-preview-settings-{}.json", std::process::id()));
+        let old = r#"{"rule_schema_version":1,"middle_drag_enabled":false}"#;
+        fs::write(&path, old).unwrap();
+        let config = load_config_at_with_migration(&path, false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        fs::remove_file(path).unwrap();
+        assert_eq!(config.rule_schema_version, CURRENT_RULE_SCHEMA_VERSION);
+        assert!(!config.middle_drag_enabled);
+    }
 
     #[test]
     fn settings_round_trip_through_an_isolated_file() {

@@ -12,10 +12,12 @@ pub mod logic;
 mod management;
 pub mod monitor;
 pub mod pin;
+mod placement_preview;
 pub mod rule;
 pub mod tray;
 pub mod window;
 mod window_title;
+pub use placement_preview::run_cli as run_placement_preview_cli;
 
 #[cfg(test)]
 pub mod test_support;

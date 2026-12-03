@@ -12,6 +12,18 @@ use tauri::AppHandle;
 
 const TOOL_ID: &str = "chuwitch-window";
 const MAX_REQUEST_BYTES: usize = 8192;
+const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn request_preview(operation: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let Some(pipe) = ManagementPipe::connect(TOOL_ID, deadline)? else { return Ok(None) };
+    let request = json!({ "command": "placement-preview", "operation": operation });
+    pipe.write_line(&request.to_string(), deadline)?;
+    let report: serde_json::Value = serde_json::from_str(&pipe.read_line_limited(deadline, MAX_PREVIEW_BYTES)?)?;
+    ensure!(report["schemaVersion"] == 1 && report["operation"] == operation,
+        "常駐中のChuwitchWindowが事前確認に対応していません。最新版で再起動してください。");
+    Ok(Some(report))
+}
 
 pub fn start(app: AppHandle, args: &[String]) -> anyhow::Result<()> {
     let origin = match args
@@ -68,6 +80,7 @@ struct Request {
     #[serde(default)]
     request_id: String,
     expected_pid: Option<u32>,
+    operation: Option<String>,
 }
 
 fn handle(
@@ -83,12 +96,21 @@ fn handle(
             command: line,
             request_id: String::new(),
             expected_pid: None,
+            operation: None,
         }
     } else {
         serde_json::from_str(&line)?
     };
     ensure!(request.request_id.len() <= 128, "要求IDが長すぎます");
     let pid = std::process::id();
+    if request.command == "placement-preview" && request.expected_pid.is_none_or(|expected| expected == pid) {
+        let operation = request.operation.as_deref().ok_or_else(|| anyhow::anyhow!("配置操作が指定されていません"))?;
+        let action = crate::placement_preview::parse_operation(operation)?;
+        let report = crate::placement_preview::inspect(operation, action).to_string();
+        ensure!(report.len() <= MAX_PREVIEW_BYTES, "配置計画が大きすぎます");
+        pipe.write_line(&report, deadline)?;
+        return Ok(false);
+    }
     let (result, detail) = match request.command.as_str() {
         _ if request.expected_pid.is_some_and(|expected| expected != pid) => {
             ("refused", "対象PIDが変わりました。")

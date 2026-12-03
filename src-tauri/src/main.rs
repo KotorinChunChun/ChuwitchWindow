@@ -4,6 +4,10 @@
 )]
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = chuwitchwindow::run_placement_preview_cli(&args) {
+        std::process::exit(code);
+    }
     let mutex_name: Vec<u16> = "Local\\KotorinToys.ChuwitchWindow.Running"
         .encode_utf16()
         .chain([0])

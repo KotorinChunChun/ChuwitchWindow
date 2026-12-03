@@ -75,6 +75,33 @@ pub(super) struct ManagementPipe {
 }
 
 impl ManagementPipe {
+    pub(super) fn connect(id: &str, deadline: Instant) -> anyhow::Result<Option<Self>> {
+        let sid = current_user_sid()?;
+        let name = wide(&format!(r"\\.\pipe\KotorinToys.{sid}.{id}"));
+        loop {
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok(Some(Self { handle: OwnedHandle(handle) }));
+            }
+            let error = unsafe { GetLastError() };
+            match error {
+                ERROR_FILE_NOT_FOUND => return Ok(None),
+                ERROR_PIPE_BUSY => {
+                    let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+                    ensure!(remaining > 0 && unsafe { WaitNamedPipeW(name.as_ptr(), remaining) } != 0,
+                        "常駐中のChuwitchWindowが応答しません。");
+                }
+                _ => anyhow::bail!("常駐中のChuwitchWindowへ接続できません (Windows {error})。"),
+            }
+        }
+    }
+
     pub(super) fn create(id: &str) -> anyhow::Result<Self> {
         let sid = current_user_sid()?;
         let name = wide(&format!(r"\\.\pipe\KotorinToys.{sid}.{id}"));
@@ -146,6 +173,10 @@ impl ManagementPipe {
     }
 
     pub(super) fn read_line(&self, deadline: Instant) -> anyhow::Result<String> {
+        self.read_line_limited(deadline, MAX_REQUEST_BYTES)
+    }
+
+    pub(super) fn read_line_limited(&self, deadline: Instant, limit: usize) -> anyhow::Result<String> {
         let mut bytes = Vec::new();
         loop {
             let mut buffer = [0u8; 512];
@@ -165,10 +196,12 @@ impl ManagementPipe {
                 deadline.saturating_duration_since(Instant::now()),
             )? as usize;
             ensure!(count != 0, "空の管理要求です");
-            bytes.extend_from_slice(&buffer[..count]);
-            ensure!(bytes.len() <= MAX_REQUEST_BYTES, "管理要求が長すぎます");
-            if let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
-                return Ok(String::from_utf8(bytes[..end].to_vec())?
+            let chunk = &buffer[..count];
+            let end = chunk.iter().position(|byte| *byte == b'\n');
+            bytes.extend_from_slice(&chunk[..end.unwrap_or(count)]);
+            ensure!(bytes.len() <= limit, "管理窓口のデータが長すぎます");
+            if end.is_some() {
+                return Ok(String::from_utf8(bytes)?
                     .trim_end_matches('\r')
                     .trim_start_matches('\u{feff}')
                     .to_owned());
