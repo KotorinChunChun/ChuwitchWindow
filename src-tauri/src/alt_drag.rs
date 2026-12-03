@@ -2,8 +2,10 @@ mod layout;
 mod visibility;
 
 use crate::config::AppConfig;
+use crate::history::{HistoryState, MoveAction};
 use crate::monitor::MonitorRect;
 use crate::rule::{is_excluded, parse_rules, RuleNode};
+use crate::window::window_process_id as window_pid;
 use crate::{pin, window};
 use layout::{DragLayout, MonitorArea, Placement};
 use std::cell::RefCell;
@@ -26,7 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetAncestor, GetClassNameW, GetMessageW, GetShellWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    GetWindowTextLengthW, IsIconic, IsWindowVisible, IsZoomed,
     SendMessageTimeoutW, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
     GA_ROOT, GWL_STYLE, HHOOK, HTCAPTION, HWND_TOP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -96,7 +98,7 @@ pub fn configure(config: &AppConfig) {
     ENABLED.store(enabled, Ordering::Release);
 }
 
-pub fn init(config: &AppConfig) {
+pub fn init(config: &AppConfig, history: HistoryState) {
     configure(config);
     let (send, receive) = mpsc::sync_channel::<Work>(1);
     thread::spawn(move || {
@@ -113,7 +115,7 @@ pub fn init(config: &AppConfig) {
                     if ENABLED.load(Ordering::Acquire) & FOLLOW_NEIGHBORS != 0 {
                         raise_group(&groups, gesture.target);
                     }
-                    run_gesture(&gesture, &mut groups);
+                    run_gesture(&gesture, &mut groups, &history);
                 }
                 Work::TitleClick { target, hit, point } => {
                     if ENABLED.load(Ordering::Acquire) & FOLLOW_NEIGHBORS != 0
@@ -254,12 +256,6 @@ fn normal_window(hwnd: HWND) -> bool {
     }
 }
 
-fn window_pid(hwnd: HWND) -> u32 {
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    pid
-}
-
 struct DragWindow {
     hwnd: HWND,
     pid: u32,
@@ -289,16 +285,19 @@ impl DragWindow {
         })
     }
 
-    fn apply_placement(&self, placement: &Placement) -> bool {
-        let rect = placement.rect(&self.raw);
-        let (width, height) = rect.size();
+    fn apply_placement(&self, placement: &Placement) -> Option<MonitorRect> {
+        let mut rect = placement.rect(&self.raw);
         let mut flags = SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE;
         let style = unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) } as u32;
         // 最大化ボタンの有無ではなく、Windowsのサイズ変更枠で判定する。
         if !placement.resizes() || style & WS_THICKFRAME.0 == 0 {
             flags |= SWP_NOSIZE;
+            let (width, height) = self.raw.size();
+            rect.right = rect.left + width;
+            rect.bottom = rect.top + height;
         }
-        normal_window(self.hwnd)
+        let (width, height) = rect.size();
+        (normal_window(self.hwnd)
             && window_pid(self.hwnd) == self.pid
             && unsafe {
                 SetWindowPos(
@@ -310,8 +309,9 @@ impl DragWindow {
                     height.max(1),
                     flags,
                 )
-            }
-            .is_ok()
+                .is_ok()
+            })
+        .then_some(rect)
     }
 }
 
@@ -328,7 +328,7 @@ fn monitor_area(monitor: HMONITOR) -> Option<MonitorArea> {
         })
 }
 
-fn run_gesture(gesture: &Gesture, groups: &mut Vec<Vec<WindowKey>>) {
+fn run_gesture(gesture: &Gesture, groups: &mut Vec<Vec<WindowKey>>, history: &HistoryState) {
     let Some(options) = OPTIONS.lock().unwrap().clone() else {
         return;
     };
@@ -372,7 +372,7 @@ fn run_gesture(gesture: &Gesture, groups: &mut Vec<Vec<WindowKey>>) {
         vec![lead]
     };
     let source = monitor_area(source_monitor);
-    move_group(
+    let moves = move_group(
         gesture,
         members,
         source,
@@ -381,6 +381,7 @@ fn run_gesture(gesture: &Gesture, groups: &mut Vec<Vec<WindowKey>>) {
         &ENABLED,
         |point| monitor_area(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }),
     );
+    history.push(moves);
 }
 
 fn move_group(
@@ -391,7 +392,7 @@ fn move_group(
     groups: &mut Vec<Vec<WindowKey>>,
     enabled: &AtomicU8,
     destination_at: impl Fn(POINT) -> Option<MonitorArea>,
-) {
+) -> Vec<MoveAction> {
     let mut bounds = members[0].frame.clone();
     for member in &members[1..] {
         bounds.left = bounds.left.min(member.frame.left);
@@ -411,21 +412,28 @@ fn move_group(
         snap: options.snap,
         resize: options.resize,
     };
-    let mut moved = false;
+    let mut moves: Vec<MoveAction> = Vec::new();
     track_gesture(gesture, enabled, |point, finished| {
         let destination = destination_at(point);
         let placement = layout.placement((point.x, point.y), destination.as_ref(), finished);
-        if !members[0].apply_placement(&placement) {
-            return false;
-        }
-        members
-            .retain(|window| window.key() == gesture.target || window.apply_placement(&placement));
-        moved = true;
+        let mut apply = |window: &DragWindow| {
+            let Some(target) = window.apply_placement(&placement) else { return false };
+            if let Some(entry) = moves.iter_mut().find(|entry| entry.hwnd == window.hwnd.0) {
+                entry.new_rect = target;
+            } else {
+                moves.push(MoveAction::tracked(window.hwnd.0, window.pid, window.raw.clone(), target));
+            }
+            true
+        };
+        if !apply(&members[0]) { return false; }
+        members.retain(|window| window.key() == gesture.target || apply(window));
         true
     });
-    if options.follow && moved {
+    if options.follow && !moves.is_empty() {
         remember_group(groups, members.iter().map(DragWindow::key).collect());
     }
+    moves.retain(|entry| entry.old_rect != entry.new_rect);
+    moves
 }
 
 fn remember_group(groups: &mut Vec<Vec<WindowKey>>, members: Vec<WindowKey>) {
@@ -647,12 +655,38 @@ mod tests {
             }),
             true,
         );
-        assert!(fixed_before.apply_placement(&placement));
-        assert!(flexible_before.apply_placement(&placement));
+        let history = HistoryState::new();
+        history.push([&fixed_before, &flexible_before].map(|window| {
+            let target = window.apply_placement(&placement).unwrap();
+            MoveAction::tracked(window.hwnd.0, window.pid, window.raw.clone(), target)
+        }).into());
         let fixed_after = DragWindow::new(fixed.0).unwrap().raw;
         let flexible_after = DragWindow::new(flexible.0).unwrap().raw;
         assert_eq!(fixed_after, rect(-13672, -14988, -13272, -14728));
         assert_eq!(flexible_after, rect(-13992, -14988, -13672, -14676));
+        crate::logic::restore_last_move(&history);
+        assert_eq!(DragWindow::new(fixed.0).unwrap().raw, fixed_before.raw);
+        assert_eq!(DragWindow::new(flexible.0).unwrap().raw, flexible_before.raw);
+    }
+
+    #[test]
+    fn group_undo_skips_a_closed_window() {
+        let closed = test_window(WS_OVERLAPPEDWINDOW, -16000, -16000);
+        let kept = test_window(WS_OVERLAPPEDWINDOW, -15500, -16000);
+        unsafe { ShowWindow(kept.0, SW_SHOWNOACTIVATE) };
+        let original = DragWindow::new(kept.0).unwrap();
+        let wrong = rect(-14000, -14000, -13600, -13740);
+        let history = HistoryState::new();
+        history.push(vec![
+            MoveAction::tracked(kept.0.0, original.pid, original.raw.clone(), wrong.clone()),
+            MoveAction::tracked(closed.0.0, window_pid(closed.0), wrong.clone(), wrong),
+        ]);
+        unsafe {
+            SetWindowPos(kept.0, HWND_TOP, -14000, -14000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+        }
+        drop(closed);
+        crate::logic::restore_last_move(&history);
+        assert_eq!(DragWindow::new(kept.0).unwrap().raw, original.raw);
     }
 
     #[test]
@@ -713,7 +747,8 @@ mod tests {
             rules: parse_rules("[]"),
         };
         let mut groups = Vec::new();
-        move_group(
+        let history = HistoryState::new();
+        history.push(move_group(
             &gesture,
             Vec::from(members),
             None,
@@ -721,9 +756,9 @@ mod tests {
             &mut groups,
             &AtomicU8::new(MIDDLE_DRAG),
             |_| None,
-        );
+        ));
         assert_eq!(groups, [keys]);
-        for (hwnd, before) in [lead.0, neighbor.0].into_iter().zip(before) {
+        for (hwnd, before) in [lead.0, neighbor.0].into_iter().zip(&before) {
             let actual = DragWindow::new(hwnd).unwrap().raw;
             assert_eq!(
                 actual,
@@ -735,6 +770,9 @@ mod tests {
                 )
             );
         }
+        crate::logic::restore_last_move(&history);
+        assert_eq!([lead.0, neighbor.0].map(|hwnd| DragWindow::new(hwnd).unwrap().raw), before);
+        assert!(history.pop().is_none());
     }
 
     #[test]

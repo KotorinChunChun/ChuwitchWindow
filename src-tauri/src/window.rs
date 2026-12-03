@@ -51,6 +51,12 @@ struct EnumState {
     monitors: Vec<crate::monitor::MonitorInfo>,
 }
 
+pub(crate) fn window_process_id(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
 /// OS上の移動候補ウィンドウを列挙する。
 /// フルスクリーンや最小化などの利用者設定は、列挙後に除外ルールで評価する。
 pub fn get_target_windows() -> Vec<WindowInfo> {
@@ -129,8 +135,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 
     // 自プロセスのウィンドウは除外（設定画面やポップアップなど）
-    let mut pid: u32 = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let pid = window_process_id(hwnd);
     if unsafe { GetCurrentProcessId() } == pid {
         return BOOL(1);
     }
@@ -179,8 +184,6 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
     // --- v0.2: プロセス名を取得 ---
     let process_name = {
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid != 0 {
             if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 let mut buf = [0u16; 260];

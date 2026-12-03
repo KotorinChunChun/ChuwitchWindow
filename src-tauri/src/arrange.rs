@@ -223,11 +223,7 @@ fn apply_arrangement(history: &HistoryState, targets: &[WindowInfo], area: &Moni
             win.hwnd, win.title,
             win.rect.left, win.rect.top, win.rect.right, win.rect.bottom,
             new_rect.left, new_rect.top, new_rect.right, new_rect.bottom);
-        actions.push(MoveAction {
-            hwnd: win.hwnd,
-            old_rect: win.rect.clone(),
-            new_rect: new_rect.clone(),
-        });
+        actions.push(MoveAction::new(win.hwnd, win.rect.clone(), new_rect.clone()));
 
         unsafe {
             let result = SetWindowPos(

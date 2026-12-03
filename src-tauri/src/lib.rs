@@ -219,7 +219,7 @@ pub fn run() {
 
             hotplug::start_hotplug_listener(app.handle().clone());
             hotkey::init(app.handle().clone());
-            alt_drag::init(&config::load_config());
+            alt_drag::init(&config::load_config(), app.state::<history::HistoryState>().inner().clone());
             tray::setup_tray(app.handle())?;
 
             if !hidden_launch(&args) {
