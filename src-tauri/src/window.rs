@@ -4,7 +4,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, CloseHandle};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, COINIT_MULTITHREADED, CLSCTX_INPROC_SERVER,
 };
@@ -55,6 +55,19 @@ pub(crate) fn window_process_id(hwnd: HWND) -> u32 {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
+}
+
+pub(crate) fn visible_frame(hwnd: HWND) -> Option<MonitorRect> {
+    let mut rect = RECT::default();
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }.ok()?;
+    (rect.left < rect.right && rect.top < rect.bottom).then(|| rect.into())
 }
 
 /// OS上の移動候補ウィンドウを列挙する。

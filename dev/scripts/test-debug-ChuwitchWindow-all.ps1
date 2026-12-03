@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $rustFilters = [ordered]@{
     All = @('')
     Drag = @('alt_drag::')
-    MonitorMovement = @('action::', 'logic::', 'window::')
+    MonitorMovement = @('action::', 'logic::', 'window::', 'placement_preview::')
     Arrange = @('arrange::', 'action::tests::cli_accepts_all_arrange_modes_and_rejects_unknown_modes')
     Rules = @('rule::')
     Settings = @('config::')
@@ -27,15 +27,15 @@ $isolation = [ordered]@{
     Drag = 'マウスフックに続く入力処理へ試験イベントを渡し、専用の実ウィンドウで受信・座標・サイズ・前後関係を検証'
     MonitorMovement = '仮想のモニター矩形と専用の実ウィンドウを使用'
     Hotkeys = 'OSのホットキーイベントをディスパッチ入口に渡す'
-    Desktop = '隠し通知窓へのWM_DISPLAYCHANGEと設定画面・トレイの試験用ウィンドウ状態を使用'
+    Desktop = '隠し窓への画面変更通知とタイマー、仮想のモニター構成、専用の実ウィンドウを使用'
     Platform = '隔離レジストリキーとタスクスケジューラ・昇格要求の代替実装を使用'
 }
 $requiredCases = [ordered]@{
-    Drag = @('middle_input_from_title_moves_test_group_and_client_click_reaches_window', 'cross_monitor_drop_moves_fixed_window_without_resizing_it', 'raises_all_group_members_above_another_window_without_moving_them')
-    MonitorMovement = @('move_actions_apply_coordinates_and_undo_restores_test_windows', 'plans_placement_for_two_sample_displays_without_touching_windows')
+    Drag = @('middle_input_from_title_moves_test_group_and_client_click_reaches_window', 'cross_monitor_drop_moves_fixed_window_without_resizing_it', 'raises_all_group_members_above_another_window_without_moving_them', 'group_undo_skips_a_closed_window')
+    MonitorMovement = @('move_actions_apply_coordinates_and_undo_restores_test_windows', 'plans_placement_for_two_sample_displays_without_touching_windows', 'movement_preview_reports_routes_and_exclusion_reasons', 'dry_run_accepts_only_explicit_placement_commands')
     Arrange = @('all_arrange_modes_apply_expected_rectangles_to_test_windows', 'plans_grid_on_selected_sample_display_without_touching_windows')
     Hotkeys = @('isolated_key_events_dispatch_each_action_and_skip_release_and_recording')
-    Desktop = @('settings_window_is_created_and_reused_by_the_window_controller', 'settings_minimize_and_arrange_focus_loss_request_window_close', 'tray_input_opens_settings_and_routes_restart_and_quit', 'display_change_message_notifies_the_application_without_changing_monitors')
+    Desktop = @('settings_window_is_created_and_reused_by_the_window_controller', 'settings_minimize_and_arrange_focus_loss_request_window_close', 'tray_input_opens_settings_and_routes_restart_and_quit', 'display_change_message_notifies_the_application_without_changing_monitors', 'display_change_burst_triggers_only_one_recovery', 'disconnect_recovery_moves_only_stranded_windows_and_preserves_fixed_size')
     Platform = @('startup_registration_and_removal_read_back_an_isolated_scheduler', 'path_registration_round_trips_in_a_separate_registry_key', 'elevation_request_uses_runas_and_recognizes_failure_without_elevating')
 }
 if ($List) {
@@ -109,7 +109,12 @@ function Test-RunningApplication([int]$AppProcessId) {
         if ($process.MainWindowTitle -notin @('', 'com.kotorichun.chuwitchwindow2-siw')) {
             throw '設定ウィンドウが表示されています。'
         }
-        @{ pid = $AppProcessId; exe = $instance.ExecutablePath; ready = $true; title = $process.MainWindowTitle } |
+        $plan = & $instance.ExecutablePath --dry-run --arrange=grid | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $plan.schemaVersion -ne 1 -or $plan.operation -ne '--arrange=grid' -or
+            $plan.moveCount -ne $plan.moves.Count -or $plan.skipCount -ne $plan.skipped.Count) {
+            throw '常駐中のアプリから配置計画を読み取れません。'
+        }
+        @{ pid = $AppProcessId; exe = $instance.ExecutablePath; ready = $true; title = $process.MainWindowTitle; dryRun = $plan.operation } |
             ConvertTo-Json | Set-Content -LiteralPath $file
         $results.Add([ordered]@{ suite = 'runtime'; passed = $true; testsPassed = 1; exitCode = 0; log = $file })
     } catch {
@@ -121,6 +126,7 @@ function Test-RunningApplication([int]$AppProcessId) {
 foreach ($filter in $rustFilters[$Feature]) {
     $arguments = @('test', '--locked', '--manifest-path', $manifest, '--lib')
     if ($filter) { $arguments += $filter }
+    $arguments += @('--', '--test-threads=1')
     $name = if ($filter) { 'rust-' + ($filter.TrimEnd(':') -replace '::', '-') } else { 'rust-all' }
     Invoke-TestSuite $name 'cargo.exe' $arguments '(?m)^test result: ok\. (\d+) passed;'
 }
@@ -128,7 +134,7 @@ foreach ($filter in $rustFilters[$Feature]) {
 if ($Feature -in @('All', 'Frontend', 'Settings')) {
     Push-Location (Join-Path $PSScriptRoot '../..')
     try {
-        Invoke-TestSuite 'frontend' 'npm.cmd' @('test') '(?m)^\s*Tests\s+(\d+) passed'
+        Invoke-TestSuite 'frontend' 'npm.cmd' @('test', '--', '--maxWorkers=1') '(?m)^\s*Tests\s+(\d+) passed'
     } finally {
         Pop-Location
     }

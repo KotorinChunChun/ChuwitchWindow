@@ -18,6 +18,25 @@ impl MonitorRect {
     pub(crate) fn size(&self) -> (i32, i32) {
         (self.right - self.left, self.bottom - self.top)
     }
+
+    pub(crate) fn intersection_area(&self, other: &Self) -> i64 {
+        let width = (i64::from(self.right.min(other.right)) - i64::from(self.left.max(other.left))).max(0);
+        let height = (i64::from(self.bottom.min(other.bottom)) - i64::from(self.top.max(other.top))).max(0);
+        width * height
+    }
+}
+
+pub(crate) fn owning_monitor_index(rect: &MonitorRect, monitors: &[MonitorInfo]) -> Option<usize> {
+    let mut largest = 0;
+    let mut owner = None;
+    for (index, monitor) in monitors.iter().enumerate() {
+        let area = rect.intersection_area(&monitor.monitor_area);
+        if area > largest {
+            largest = area;
+            owner = Some(index);
+        }
+    }
+    owner
 }
 
 pub(crate) fn work_area_scale(source: &MonitorRect, destination: &MonitorRect) -> (f32, f32) {

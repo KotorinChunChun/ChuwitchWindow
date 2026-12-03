@@ -1,14 +1,38 @@
+use crate::config::AppConfig;
+use crate::monitor::{get_all_monitors, owning_monitor_index, MonitorInfo, MonitorRect};
+use crate::window::{get_target_windows, visible_frame, WindowInfo};
 use std::cell::RefCell;
 use std::sync::Once;
 use tauri::{AppHandle, Emitter};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-    TranslateMessage, WM_DISPLAYCHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, IsIconic,
+    IsWindowVisible, IsZoomed, KillTimer, RegisterClassW, SetTimer, SetWindowPos, TranslateMessage,
+    DBT_DEVNODES_CHANGED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
+const RECOVERY_TIMER: usize = 1;
+const DISPLAY_SETTLE_MS: u32 = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayEvent {
+    Changed,
+    Settled,
+}
+
 thread_local! {
-    static NOTIFY: RefCell<Option<Box<dyn Fn(&str)>>> = RefCell::new(None);
+    static NOTIFY: RefCell<Option<Box<dyn FnMut(DisplayEvent)>>> = RefCell::new(None);
+}
+
+fn notify(event: DisplayEvent) {
+    NOTIFY.with(|slot| {
+        if let Ok(mut handler) = slot.try_borrow_mut() {
+            let Some(handler) = handler.as_mut() else { return };
+            handler(event);
+        }
+    });
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -17,13 +41,17 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_DISPLAYCHANGE {
-        tracing::info!("WM_DISPLAYCHANGE detected!");
-        NOTIFY.with_borrow(|notify| {
-            if let Some(notify) = notify {
-                notify("display-changed");
-            }
-        });
+    if msg == WM_DISPLAYCHANGE || msg == WM_DEVICECHANGE && wparam.0 == DBT_DEVNODES_CHANGED as usize {
+        // 同じIDのタイマーを更新し、Windowsの配置変更が落ち着いてから判断する。
+        if SetTimer(hwnd, RECOVERY_TIMER, DISPLAY_SETTLE_MS, None) == 0 {
+            tracing::warn!("画面変更後のウィンドウ回収タイマーを作成できません");
+        }
+        if msg == WM_DISPLAYCHANGE {
+            notify(DisplayEvent::Changed);
+        }
+    } else if msg == WM_TIMER && wparam.0 == RECOVERY_TIMER && KillTimer(hwnd, RECOVERY_TIMER).is_ok() {
+        notify(DisplayEvent::Settled);
+        return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -32,8 +60,30 @@ pub fn start_hotplug_listener(app_handle: AppHandle) {
     static START: Once = Once::new();
     START.call_once(move || {
         std::thread::spawn(move || unsafe {
-            let hwnd = listener_window(move |event| {
-                let _ = app_handle.emit(event, ());
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut previous = get_all_monitors();
+            let hwnd = listener_window(move |event| match event {
+                DisplayEvent::Changed => { let _ = app_handle.emit("display-changed", ()); }
+                DisplayEvent::Settled => {
+                    let current = get_all_monitors();
+                    if current.is_empty() {
+                        return; // 復帰中の一時的な0画面は前回の構成を失わない。
+                    }
+                    if current.len() < previous.len() {
+                        let config = crate::config::load_config_read_only();
+                        let moves = plan_recovery(
+                            &previous, &current, &get_target_windows(), &config, crate::pin::is_pinned,
+                            |window| visible_frame(HWND(window.hwnd)).unwrap_or_else(|| window.rect.clone()),
+                        );
+                        for movement in moves {
+                            movement.apply();
+                        }
+                    }
+                    if current.len() != previous.len() {
+                        let _ = app_handle.emit("display-changed", ());
+                    }
+                    previous = current;
+                }
             });
             if hwnd.0 == 0 {
                 tracing::warn!("ディスプレイ変更の通知ウィンドウを作成できません");
@@ -48,7 +98,7 @@ pub fn start_hotplug_listener(app_handle: AppHandle) {
     });
 }
 
-fn listener_window(notify: impl Fn(&str) + 'static) -> HWND {
+fn listener_window(notify: impl FnMut(DisplayEvent) + 'static) -> HWND {
     use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
     static REGISTER: Once = Once::new();
     let class_name = windows::core::w!("ChuwitchHotplugClass");
@@ -78,22 +128,92 @@ fn listener_window(notify: impl Fn(&str) + 'static) -> HWND {
     }
 }
 
+struct RecoveryMove {
+    hwnd: isize,
+    observed: MonitorRect,
+    x: i32,
+    y: i32,
+}
+
+impl RecoveryMove {
+    fn apply(&self) -> bool {
+        let hwnd = HWND(self.hwnd);
+        let mut rect = RECT::default();
+        // 計画の後にWindowsや利用者が窓を移動していたら、その位置を優先する。
+        unsafe {
+            IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && !IsZoomed(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut rect).is_ok()
+                && MonitorRect::from(rect) == self.observed
+                && SetWindowPos(
+                    hwnd, HWND::default(), self.x, self.y, 0, 0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                ).is_ok()
+        }
+    }
+}
+
+fn plan_recovery(
+    previous: &[MonitorInfo],
+    current: &[MonitorInfo],
+    windows: &[WindowInfo],
+    config: &AppConfig,
+    pinned: impl Fn(isize) -> bool,
+    frame: impl Fn(&WindowInfo) -> MonitorRect,
+) -> Vec<RecoveryMove> {
+    if current.is_empty() || current.len() >= previous.len() {
+        return Vec::new();
+    }
+    let destination = current.iter().find(|monitor| config.primary_monitor_id.as_ref() == Some(&monitor.name))
+        .or_else(|| current.iter().find(|monitor| monitor.is_primary))
+        .unwrap_or(&current[0]);
+    let dest = &destination.work_area;
+    let rules = crate::rule::parse_rules(&config.exclusion_rules);
+    windows.iter().filter_map(|window| {
+        if window.is_minimized || window.is_maximized || window.is_fullscreen
+            || pinned(window.hwnd) || crate::rule::is_excluded(window, &rules)
+        {
+            return None;
+        }
+        let frame = frame(window);
+        if owning_monitor_index(&frame, current).is_some() {
+            return None;
+        }
+        let source = &previous[owning_monitor_index(&frame, previous)?].work_area;
+        let (width, height) = frame.size();
+        let left = (dest.left + (frame.left - source.left)).clamp(dest.left, (dest.right - width).max(dest.left));
+        let top = (dest.top + (frame.top - source.top)).clamp(dest.top, (dest.bottom - height).max(dest.top));
+        Some(RecoveryMove {
+            hwnd: window.hwnd,
+            observed: window.rect.clone(),
+            x: window.rect.left + (left - frame.left),
+            y: window.rect.top + (top - frame.top),
+        })
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{monitor_1920, rect, test_window, WindowBuilder};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SendMessageW, WM_NULL};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, PeekMessageW, SendMessageW, ShowWindow, MSG, PM_REMOVE, SW_SHOWNOACTIVATE,
+        WM_NULL, WS_CAPTION, WS_SYSMENU,
+    };
 
     #[test]
     fn display_change_message_notifies_the_application_without_changing_monitors() {
         let count = Arc::new(AtomicUsize::new(0));
         let listener_count = count.clone();
         let hwnd = listener_window(move |event| {
-            assert_eq!(event, "display-changed");
-            listener_count.fetch_add(1, Ordering::Relaxed);
+            if event == DisplayEvent::Changed {
+                listener_count.fetch_add(1, Ordering::Relaxed);
+            }
         });
         assert_ne!(hwnd.0, 0);
         unsafe { SendMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0)) };
@@ -102,5 +222,106 @@ mod tests {
         unsafe { DestroyWindow(hwnd) }.unwrap();
         NOTIFY.with_borrow_mut(Option::take);
         assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn display_change_burst_triggers_only_one_recovery() {
+        let settled = Arc::new(AtomicUsize::new(0));
+        let receiver = settled.clone();
+        let hwnd = listener_window(move |event| {
+            if event == DisplayEvent::Settled {
+                receiver.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_ne!(hwnd.0, 0);
+        unsafe {
+            SendMessageW(hwnd, WM_DISPLAYCHANGE, WPARAM(32), LPARAM(0));
+            SendMessageW(hwnd, WM_DEVICECHANGE, WPARAM(DBT_DEVNODES_CHANGED as usize), LPARAM(0));
+            SendMessageW(hwnd, WM_DISPLAYCHANGE, WPARAM(32), LPARAM(0));
+        }
+        assert_eq!(settled.load(Ordering::Relaxed), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut message = MSG::default();
+        while settled.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            unsafe {
+                if PeekMessageW(&mut message, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, WPARAM(RECOVERY_TIMER), LPARAM(0));
+            DestroyWindow(hwnd).unwrap();
+        }
+        NOTIFY.with_borrow_mut(Option::take);
+        assert_eq!(settled.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn disconnect_recovery_moves_only_stranded_windows_and_preserves_fixed_size() {
+        let fixture = test_window(WS_CAPTION | WS_SYSMENU, -15800, -15850);
+        let already_recovered = test_window(WS_CAPTION | WS_SYSMENU, -15700, -15550);
+        for hwnd in [fixture.0, already_recovered.0] {
+            unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
+        let position = |hwnd| {
+            let mut bounds = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut bounds) }.unwrap();
+            MonitorRect::from(bounds)
+        };
+        let mut lost = monitor_1920("lost", -16000);
+        lost.monitor_area = rect(-16000, -16000, -14500, -15300);
+        lost.work_area = lost.monitor_area.clone();
+        let mut primary = monitor_1920("primary", -14000);
+        primary.monitor_area = rect(-14000, -15000, -13000, -14300);
+        primary.work_area = rect(-14000, -14980, -13000, -14300);
+        primary.is_primary = true;
+        let mut selected = monitor_1920("selected", -12500);
+        selected.monitor_area = rect(-12500, -15000, -11600, -14300);
+        selected.work_area = selected.monitor_area.clone();
+        selected.is_primary = false;
+        let current = [primary.clone(), selected.clone()];
+        let previous = [primary, selected, lost];
+        let before = position(fixture.0);
+        let recovery_snapshot = position(already_recovered.0);
+        let windows = vec![
+            WindowBuilder::new(fixture.0.0).rect(before.left, before.top, before.right, before.bottom).build(),
+            WindowBuilder::new(already_recovered.0.0).rect(recovery_snapshot.left, recovery_snapshot.top, recovery_snapshot.right, recovery_snapshot.bottom).build(),
+            WindowBuilder::new(1).rect(-14510, -14900, -13999, -14500).build(), // 現役画面に一部表示
+            WindowBuilder::new(2).rect(-15800, -15850, -15500, -15650).build(), // ピン留め
+            WindowBuilder::new(3).rect(-15800, -15850, -15500, -15650).process("blocked.exe").build(),
+            WindowBuilder::new(4).rect(-15800, -15850, -15500, -15650).minimized(true).build(),
+            WindowBuilder::new(5).rect(-15800, -15850, -15500, -15650).maximized(true).build(),
+            WindowBuilder::new(6).rect(-15800, -15850, -15500, -15650).fullscreen(true).build(),
+            WindowBuilder::new(7).rect(-4000, -4000, -3700, -3800).build(), // 以前から画面外
+        ];
+        let mut config = AppConfig {
+            primary_monitor_id: Some("selected".into()),
+            exclusion_rules: r#"{"type":"rule","conditions":[{"field":"process_name","operator":"equals","value":"blocked.exe"}]}"#.into(),
+            ..AppConfig::default()
+        };
+        let plan = |old: &[MonitorInfo], new: &[MonitorInfo], config: &AppConfig| {
+            plan_recovery(old, new, &windows, config, |hwnd| hwnd == 2, |window| window.rect.clone())
+        };
+        assert!(plan(&previous, &previous, &config).is_empty());
+        assert!(plan(&previous, &[], &config).is_empty());
+        let moves = plan(&previous, &current, &config);
+        assert_eq!(moves.iter().map(|movement| movement.hwnd).collect::<Vec<_>>(), [fixture.0.0, already_recovered.0.0]);
+        assert!(moves[0].apply());
+        let after = position(fixture.0);
+        assert_eq!((after.left, after.top), (-12300, -14850));
+        assert_eq!(after.size(), before.size());
+
+        // 配置計画の後にWindowsが窓を先に戻した場合は、その結果を保つ。
+        unsafe {
+            SetWindowPos(already_recovered.0, HWND::default(), -13900, -14900, 0, 0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+        }
+        assert!(!moves[1].apply());
+        assert_eq!(position(already_recovered.0).left, -13900);
+
+        config.primary_monitor_id = Some("lost".into());
+        assert_eq!(plan(&previous, &current, &config)[0].x, -13800);
     }
 }

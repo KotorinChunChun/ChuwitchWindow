@@ -281,7 +281,7 @@ impl DragWindow {
             hwnd,
             pid,
             raw: raw.into(),
-            frame: visibility::visible_frame(hwnd).unwrap_or_else(|| raw.into()),
+            frame: window::visible_frame(hwnd).unwrap_or_else(|| raw.into()),
         })
     }
 

@@ -1,7 +1,7 @@
 use crate::{
     action::Action,
     history::{HistoryState, MoveAction},
-    monitor::{get_all_monitors, MonitorInfo},
+    monitor::{get_all_monitors, owning_monitor_index, MonitorInfo},
     placement_preview::PlacementPlan,
     window::{get_target_windows, move_windows, WindowInfo},
 };
@@ -51,30 +51,11 @@ pub fn group_windows_by_monitor(
     if monitors.is_empty() {
         return Vec::new();
     }
-    let mut windows_by_monitor: Vec<Vec<WindowInfo>> = vec![Vec::new(); monitors.len()];
-    
-    for win in windows.iter() {
-        let mut matched_idx = 0;
-        let mut max_area = 0;
-        
-        for (i, m) in monitors.iter().enumerate() {
-            let intersect_left = win.rect.left.max(m.monitor_area.left);
-            let intersect_right = win.rect.right.min(m.monitor_area.right);
-            let intersect_top = win.rect.top.max(m.monitor_area.top);
-            let intersect_bottom = win.rect.bottom.min(m.monitor_area.bottom);
-            
-            if intersect_right > intersect_left && intersect_bottom > intersect_top {
-                let area = (intersect_right - intersect_left) * (intersect_bottom - intersect_top);
-                if area > max_area {
-                    max_area = area;
-                    matched_idx = i;
-                }
-            }
-        }
-        
-        windows_by_monitor[matched_idx].push(win.clone());
+    let mut windows_by_monitor = vec![Vec::new(); monitors.len()];
+    for window in windows {
+        let index = owning_monitor_index(&window.rect, monitors).unwrap_or(0);
+        windows_by_monitor[index].push(window.clone());
     }
-    
     windows_by_monitor
 }
 

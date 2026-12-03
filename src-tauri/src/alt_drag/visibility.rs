@@ -1,8 +1,9 @@
 use crate::monitor::MonitorRect;
+use crate::window::visible_frame;
 use std::collections::HashSet;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DWMWA_CLOAKED,
 };
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -62,19 +63,6 @@ unsafe extern "system" fn add_monitor(
     let desktop = &mut *(data.0 as *mut Vec<MonitorRect>);
     desktop.push((*bounds).into());
     BOOL(1)
-}
-
-pub(super) fn visible_frame(hwnd: HWND) -> Option<MonitorRect> {
-    let mut rect = RECT::default();
-    let result = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut rect as *mut RECT).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        )
-    };
-    (result.is_ok() && rect.left < rect.right && rect.top < rect.bottom).then(|| rect.into())
 }
 
 fn occluding_frame(hwnd: HWND) -> Option<MonitorRect> {
