@@ -1,16 +1,21 @@
 use directories::ProjectDirs;
 use std::fs;
+use std::path::Path;
+use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::{fmt, EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-pub fn setup_logger() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+pub(crate) fn daily_file_writer(directory: &Path) -> (NonBlocking, WorkerGuard) {
+    tracing_appender::non_blocking(tracing_appender::rolling::daily(directory, "chuwitchwindow.log"))
+}
+
+pub fn setup_logger() -> Option<WorkerGuard> {
     let proj_dirs = ProjectDirs::from("com", "kotorichun", "chuwitchwindow")?;
     let log_dir = proj_dirs.data_local_dir().join("logs");
     
     // 更新後や第2インスタンスの起動でも、既存ログを保持する。
     fs::create_dir_all(&log_dir).ok()?;
 
-    let file_appender = tracing_appender::rolling::daily(&log_dir, "chuwitchwindow.log");
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    let (non_blocking, guard) = daily_file_writer(&log_dir);
 
     // ログフォーマットを読みやすく整形 (prettyフォーマットで余白を追加)
     tracing_subscriber::registry()

@@ -56,6 +56,14 @@ KotorinToysに収録された開発版では、ChuwitchWindowのディレクト�
 
 CLIは物理マウス・キーボード、モニター着脱、通知領域のシェル表示、UACダイアログを代替入力や試験用の実装で扱います。利用者のウィンドウ配置、画面構成、タスク登録、ユーザーPATHを使った実機確認とは区別します。
 
+### モニターを外したときのログを確認する
+
+常駐中にモニターを外した時刻を控え、`%LOCALAPPDATA%\kotorichun\chuwitchwindow\data\logs` にある日別ログ `chuwitchwindow.log.YYYY-MM-DD` で `displayTopology` を探します。ファイル名の日付とログの時刻はUTCです。切断前後の各画面について、画面番号、プライマリかどうか、画面全体と作業領域の座標が並びます。同じ `operation` の行を追うと、各ウィンドウの判定理由と移動結果を確認できます。
+
+- `recoverySkipped` は見送りです。ピン留め、除外ルール、現役画面に表示済み、計画後に座標が変化したなどの理由が付きます。
+- `recoveryRequested` はWindowsが移動要求を受け付けた時点です。移動前と予定の座標が付きます。
+- `recoveryConfirmed` は移動後に読み直した座標とサイズが計画に一致した結果です。`recoveryUnconfirmed` は1秒以内に一致しなかった結果で、読み取れた実座標と理由が付きます。Windowsが要求を拒否した場合は `recoveryRequestFailed` が残ります。
+
 ### 2画面の配置計画だけを検証する
 
 製品CLIでは `ChuwitchWindow --dry-run --rotate-cw` や `ChuwitchWindow --dry-run --arrange=grid` で、現在の画面に対する予定をJSONで取得できます。 `moves` には移動先のモニター番号と画面座標、`skipped` には対象外にした理由が入ります。理由は `pinned`（ピン留め）、`excludedRule`（除外ルール）、`outsideOperation`（範囲外）、`fixedSize`（整列時の固定サイズ）、`noDestination`（画面なし）です。無効な指定は終了コード2です。
