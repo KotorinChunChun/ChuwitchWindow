@@ -2,6 +2,7 @@ pub mod action;
 pub mod admin;
 mod alt_drag;
 pub mod arrange;
+mod layout;
 pub mod commands;
 pub mod config;
 pub mod history;

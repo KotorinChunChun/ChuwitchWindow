@@ -41,17 +41,9 @@ pub fn parse_cli_actions(args: &[String]) -> Result<Vec<Action>, ParseError> {
             "--gather" => actions.push(Action::Gather),
             "--arrange" => actions.push(Action::Arrange),
             other if other.starts_with("--arrange=") => {
-                let kind = match &other[10..] {
-                    "grid" => ArrangeType::Grid,
-                    "vertical" => ArrangeType::Vertical,
-                    "horizontal" => ArrangeType::Horizontal,
-                    "cascade" => ArrangeType::Cascade,
-                    _ => {
-                        return Err(ParseError {
-                            message: "use --arrange=grid|vertical|horizontal|cascade".into(),
-                        })
-                    }
-                };
+                let kind = ArrangeType::parse(&other[10..]).ok_or_else(|| ParseError {
+                    message: "use --arrange=grid|vertical|horizontal|cascade".into(),
+                })?;
                 actions.push(Action::ArrangeNow(kind));
             }
             "--swap" => {
@@ -231,6 +223,7 @@ mod tests {
                 Action::ArrangeNow(ArrangeType::Cascade),
             ]
         );
+        assert_eq!(parse_cli_actions(&args(&["--arrange=Vertical"])).unwrap(), [Action::ArrangeNow(ArrangeType::Vertical)]);
         assert!(parse_cli_actions(&args(&["--arrange=other"])).is_err());
     }
 

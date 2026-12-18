@@ -1,5 +1,5 @@
 use crate::{
-    history::{HistoryState, MoveAction},
+    history::HistoryState,
     monitor::{get_all_monitors, MonitorInfo},
     window::{get_target_windows, move_windows, WindowInfo},
 };
@@ -134,16 +134,7 @@ pub fn handle_rotate(app: &tauri::AppHandle, clockwise: bool) {
     }
 
     let history_state = app.state::<HistoryState>();
-    let mut actions = Vec::new();
-
-    for win in windows.iter() {
-        actions.push(MoveAction {
-            hwnd: win.hwnd,
-            old_rect: win.rect.clone(),
-            new_rect: win.rect.clone(),
-        });
-    }
-    history_state.push(actions);
+    history_state.push_windows(&windows);
 
     let windows_by_monitor = group_windows_by_monitor(&windows, &monitors);
     
@@ -159,26 +150,8 @@ pub fn handle_undo(app: &tauri::AppHandle) {
 
 fn restore_last_move(history_state: &HistoryState) {
     if let Some(actions) = history_state.pop() {
-        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, HWND_TOP};
-        use windows::Win32::Foundation::HWND;
-
-        // Undo is just shifting back to old_rect exact coordinates
-        // Preserve Z-order ideally, but for now absolute position is restored
         for action in actions.iter().rev() {
-            let hwnd = HWND(action.hwnd as isize);
-            let w = action.old_rect.right - action.old_rect.left;
-            let h = action.old_rect.bottom - action.old_rect.top;
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    action.old_rect.left,
-                    action.old_rect.top,
-                    w,
-                    h,
-                    SWP_NOACTIVATE,
-                );
-            }
+            crate::window::place_window(action.hwnd, &action.old_rect, action.was_maximized);
         }
     }
 }
@@ -203,15 +176,7 @@ pub fn handle_swap_target(app: &tauri::AppHandle, target_num: u32) {
     }
 
     let history_state = app.state::<HistoryState>();
-    let mut actions = Vec::new();
-    for win in windows.iter() {
-        actions.push(MoveAction {
-            hwnd: win.hwnd,
-            old_rect: win.rect.clone(),
-            new_rect: win.rect.clone(),
-        });
-    }
-    history_state.push(actions);
+    history_state.push_windows(&windows);
 
     let windows_by_monitor = group_windows_by_monitor(&windows, &monitors);
 
@@ -242,15 +207,7 @@ pub fn handle_escape(app: &tauri::AppHandle) {
     if windows.is_empty() { return; }
         
     let history_state = app.state::<HistoryState>();
-    let mut actions = Vec::new();
-    for win in windows.iter() {
-        actions.push(MoveAction {
-            hwnd: win.hwnd,
-            old_rect: win.rect.clone(),
-            new_rect: win.rect.clone(),
-        });
-    }
-    history_state.push(actions);
+    history_state.push_windows(&windows);
     
     let windows_by_monitor = group_windows_by_monitor(&windows, &monitors);
     move_between(&windows_by_monitor, &monitors, [(active_idx, target_idx)]);
@@ -277,15 +234,7 @@ pub fn handle_gather(app: &tauri::AppHandle) {
     if windows.is_empty() { return; }
         
     let history_state = app.state::<HistoryState>();
-    let mut actions = Vec::new();
-    for win in windows.iter() {
-        actions.push(MoveAction {
-            hwnd: win.hwnd,
-            old_rect: win.rect.clone(),
-            new_rect: win.rect.clone(),
-        });
-    }
-    history_state.push(actions);
+    history_state.push_windows(&windows);
     
     let windows_by_monitor = group_windows_by_monitor(&windows, &monitors);
     
@@ -425,11 +374,7 @@ mod tests {
             (vec![(0, escape_destination(&monitors, 0).unwrap())], [-13900, -13800]),
             (gather_routes(2, 0).collect(), [-15900, -15800]),
         ] {
-            history.push(windows.iter().map(|window| MoveAction {
-                hwnd: window.hwnd,
-                old_rect: window.rect.clone(),
-                new_rect: window.rect.clone(),
-            }).collect());
+            history.push_windows(&windows);
             move_between(&by_monitor, &monitors, routes);
             let after = [read(first.0), read(second.0)];
             assert_eq!(after.each_ref().map(|rect| rect.left), expected_x);
