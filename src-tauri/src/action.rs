@@ -1,61 +1,117 @@
-//! ショートカットキー・CLI 引数から実行される操作の定義
-//!
-//! ホットキーのディスパッチ（`hotkey.rs`）と CLI 引数のディスパッチ（`lib.rs`）で
-//! 「どの操作を実行するか」の対応表を二重に持たないよう、操作をこの列挙型に集約する。
-
+use crate::arrange::ArrangeType;
 use tauri::{AppHandle, Emitter};
 
-use crate::arrange::ArrangeType;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// 増加方向へシフト
-    RotateCw,
-    /// 減少方向へシフト
-    RotateCcw,
+    Rotate { clockwise: bool },
     Undo,
-    /// アクティブウィンドウのピン留めトグル (SPEC 2-1)
     PinToggle,
-    /// 一斉退避 (SPEC 2-3)
     Escape,
-    /// 一極集中 (SPEC 2-3)
     Gather,
-    /// 自動整列ポップアップの表示 (SPEC 2-5)
     Arrange,
-    /// ポップアップを出さずに、アクティブなモニターを指定の方法で整列する（CLI 用）
-    ArrangeWith(ArrangeType),
-    /// プライマリモニターと指定番号のモニターを入れ替え
-    SwapTarget(u32),
+    ArrangeNow(ArrangeType),
+    Swap { target: u32 },
 }
 
-impl Action {
-    /// CLI 引数 1 つを操作に変換する (SPEC 2-4)。アクション以外の引数は `None`。
-    ///
-    /// 自動整列は、ワンショット実行ではポップアップを表示できないため、
-    /// `--arrange=grid` のように整列方法を指定した形だけを受け付ける。
-    pub fn from_cli_arg(arg: &str) -> Option<Self> {
-        if let Some(name) = arg.strip_prefix("--arrange=") {
-            return ArrangeType::parse(name).map(Self::ArrangeWith);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+}
+
+pub fn parse_cli_actions(args: &[String]) -> Result<Vec<Action>, ParseError> {
+    let mut actions = Vec::new();
+    let mut i = 1; // skip argv0
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--startup" | "--autostart" | "--hidden" | "--hide" | "-hide" => {}
+            "--launch-origin" => {
+                i += 1;
+                if args.get(i).is_none_or(|origin| origin.starts_with('-')) {
+                    return Err(ParseError {
+                        message: "--launch-origin requires a value".into(),
+                    });
+                }
+            }
+            "--rotate-cw" | "--shift-next" => actions.push(Action::Rotate { clockwise: true }),
+            "--rotate-ccw" | "--shift-prev" => actions.push(Action::Rotate { clockwise: false }),
+            "--undo" => actions.push(Action::Undo),
+            "--pin-toggle" => actions.push(Action::PinToggle),
+            "--escape" => actions.push(Action::Escape),
+            "--gather" => actions.push(Action::Gather),
+            "--arrange" => actions.push(Action::Arrange),
+            other if other.starts_with("--arrange=") => {
+                let kind = ArrangeType::parse(&other[10..]).ok_or_else(|| ParseError {
+                    message: "use --arrange=grid|vertical|horizontal|cascade".into(),
+                })?;
+                actions.push(Action::ArrangeNow(kind));
+            }
+            "--swap" => {
+                return Err(ParseError {
+                    message: "use --swap=N (N = 2..9, primary vs that monitor)".into(),
+                });
+            }
+            other if other.starts_with("--swap=") => {
+                let raw = &other[7..];
+                if raw.is_empty() {
+                    return Err(ParseError {
+                        message: "invalid --swap=".into(),
+                    });
+                }
+                let n: u32 = raw.parse().map_err(|_| ParseError {
+                    message: "invalid --swap=".into(),
+                })?;
+                if !(2..=9).contains(&n) {
+                    return Err(ParseError {
+                        message: "swap target must be 2..9".into(),
+                    });
+                }
+                actions.push(Action::Swap { target: n });
+            }
+            other if other.starts_with('-') => {
+                return Err(ParseError {
+                    message: format!("unknown option: {other}"),
+                });
+            }
+            _ => {}
         }
-        match arg {
-            "--rotate-cw" => Some(Self::RotateCw),
-            "--rotate-ccw" => Some(Self::RotateCcw),
-            "--undo" => Some(Self::Undo),
-            "--pin-toggle" => Some(Self::PinToggle),
-            "--escape" => Some(Self::Escape),
-            "--gather" => Some(Self::Gather),
-            _ => arg
-                .strip_prefix("--swap=")
-                .and_then(|n| n.parse().ok())
-                .map(Self::SwapTarget),
+        i += 1;
+    }
+    Ok(actions)
+}
+
+pub fn parse_trigger_action(name: &str) -> Result<Action, ParseError> {
+    match name {
+        "rotate_cw" => Ok(Action::Rotate { clockwise: true }),
+        "rotate_ccw" => Ok(Action::Rotate { clockwise: false }),
+        "undo" => Ok(Action::Undo),
+        "pin_toggle" => Ok(Action::PinToggle),
+        "escape" => Ok(Action::Escape),
+        "gather" => Ok(Action::Gather),
+        "arrange" => Ok(Action::Arrange),
+        other if other.starts_with("swap_target_") => {
+            let n: u32 = other
+                .trim_start_matches("swap_target_")
+                .parse()
+                .map_err(|_| ParseError {
+                    message: format!("unknown action: {other}"),
+                })?;
+            if !(2..=9).contains(&n) {
+                return Err(ParseError {
+                    message: "swap target must be 2..9".into(),
+                });
+            }
+            Ok(Action::Swap { target: n })
         }
+        other => Err(ParseError {
+            message: format!("unknown action: {other}"),
+        }),
     }
 }
 
-pub fn execute(app: &AppHandle, action: Action) {
+pub fn dispatch_action(app: &AppHandle, action: Action) {
     match action {
-        Action::RotateCw => crate::logic::handle_rotate(app, true),
-        Action::RotateCcw => crate::logic::handle_rotate(app, false),
+        Action::Rotate { clockwise } => crate::logic::handle_rotate(app, clockwise),
         Action::Undo => crate::logic::handle_undo(app),
         Action::PinToggle => {
             crate::pin::toggle_pin();
@@ -64,41 +120,140 @@ pub fn execute(app: &AppHandle, action: Action) {
         Action::Escape => crate::logic::handle_escape(app),
         Action::Gather => crate::logic::handle_gather(app),
         Action::Arrange => crate::show_arrange_window(app),
-        Action::ArrangeWith(arrange_type) => crate::arrange::handle_arrange(app, arrange_type, None),
-        Action::SwapTarget(n) => crate::logic::handle_swap_target(app, n),
+        Action::ArrangeNow(kind) => crate::arrange::handle_arrange_on_active_monitor(app, kind),
+        Action::Swap { target } => crate::logic::handle_swap_target(app, target),
     }
+}
+
+/// アクションを1件でも実行したら true。パース失敗は Err。
+pub fn dispatch_cli_action(app: &AppHandle, args: &[String]) -> Result<bool, ParseError> {
+    let actions = parse_cli_actions(args)?;
+    if actions.is_empty() {
+        return Ok(false);
+    }
+    for action in actions {
+        dispatch_action(app, action);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_from_cli_arg_actions() {
-        assert_eq!(Action::from_cli_arg("--rotate-cw"), Some(Action::RotateCw));
-        assert_eq!(Action::from_cli_arg("--rotate-ccw"), Some(Action::RotateCcw));
-        assert_eq!(Action::from_cli_arg("--undo"), Some(Action::Undo));
-        assert_eq!(Action::from_cli_arg("--pin-toggle"), Some(Action::PinToggle));
-        assert_eq!(Action::from_cli_arg("--escape"), Some(Action::Escape));
-        assert_eq!(Action::from_cli_arg("--gather"), Some(Action::Gather));
-        assert_eq!(Action::from_cli_arg("--swap=3"), Some(Action::SwapTarget(3)));
-        assert_eq!(Action::from_cli_arg("--arrange=grid"), Some(Action::ArrangeWith(ArrangeType::Grid)));
-        assert_eq!(Action::from_cli_arg("--arrange=Vertical"), Some(Action::ArrangeWith(ArrangeType::Vertical)));
-        assert_eq!(Action::from_cli_arg("--arrange=horizontal"), Some(Action::ArrangeWith(ArrangeType::Horizontal)));
-        assert_eq!(Action::from_cli_arg("--arrange=cascade"), Some(Action::ArrangeWith(ArrangeType::Cascade)));
+    fn args(rest: &[&str]) -> Vec<String> {
+        std::iter::once("exe".to_string())
+            .chain(rest.iter().map(|s| s.to_string()))
+            .collect()
     }
 
     #[test]
-    fn test_from_cli_arg_non_actions() {
-        // 起動オプションや実行ファイルパスはアクションではない
-        assert_eq!(Action::from_cli_arg("--autostart"), None);
-        assert_eq!(Action::from_cli_arg("--hide"), None);
-        assert_eq!(Action::from_cli_arg("C:\\app\\chuwitchwindow.exe"), None);
-        // 番号が不正な --swap は無視する
-        assert_eq!(Action::from_cli_arg("--swap="), None);
-        assert_eq!(Action::from_cli_arg("--swap=x"), None);
-        // ポップアップ表示は CLI からは受け付けない
-        assert_eq!(Action::from_cli_arg("--arrange"), None);
-        assert_eq!(Action::from_cli_arg("--arrange=tile"), None);
+    fn shift_next_alias() {
+        assert_eq!(
+            parse_cli_actions(&args(&["--shift-next"])).unwrap(),
+            vec![Action::Rotate { clockwise: true }]
+        );
+    }
+
+    #[test]
+    fn shift_prev_alias() {
+        assert_eq!(
+            parse_cli_actions(&args(&["--shift-prev"])).unwrap(),
+            vec![Action::Rotate { clockwise: false }]
+        );
+    }
+
+    #[test]
+    fn rotate_cw() {
+        assert_eq!(
+            parse_cli_actions(&args(&["--rotate-cw"])).unwrap(),
+            vec![Action::Rotate { clockwise: true }]
+        );
+    }
+
+    #[test]
+    fn flags_only_are_empty() {
+        assert_eq!(
+            parse_cli_actions(&args(&["--autostart", "--hide"])).unwrap(),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn multiple_actions_preserve_order() {
+        assert_eq!(
+            parse_cli_actions(&args(&["--rotate-cw", "--undo"])).unwrap(),
+            vec![Action::Rotate { clockwise: true }, Action::Undo]
+        );
+    }
+
+    #[test]
+    fn swap_2_and_9_ok() {
+        assert_eq!(
+            parse_cli_actions(&args(&["--swap=2"])).unwrap(),
+            vec![Action::Swap { target: 2 }]
+        );
+        assert_eq!(
+            parse_cli_actions(&args(&["--swap=9"])).unwrap(),
+            vec![Action::Swap { target: 9 }]
+        );
+    }
+
+    #[test]
+    fn rejects_swap_two_positional() {
+        assert!(parse_cli_actions(&args(&["--swap", "1", "2"])).is_err());
+    }
+
+    #[test]
+    fn cli_accepts_all_arrange_modes_and_rejects_unknown_modes() {
+        assert_eq!(
+            parse_cli_actions(&args(&[
+                "--arrange",
+                "--arrange=grid",
+                "--arrange=vertical",
+                "--arrange=horizontal",
+                "--arrange=cascade",
+            ]))
+            .unwrap(),
+            vec![
+                Action::Arrange,
+                Action::ArrangeNow(ArrangeType::Grid),
+                Action::ArrangeNow(ArrangeType::Vertical),
+                Action::ArrangeNow(ArrangeType::Horizontal),
+                Action::ArrangeNow(ArrangeType::Cascade),
+            ]
+        );
+        assert_eq!(parse_cli_actions(&args(&["--arrange=Vertical"])).unwrap(), [Action::ArrangeNow(ArrangeType::Vertical)]);
+        assert!(parse_cli_actions(&args(&["--arrange=other"])).is_err());
+    }
+
+    #[test]
+    fn rejects_swap_empty_and_bounds() {
+        assert!(parse_cli_actions(&args(&["--swap="])).is_err());
+        assert!(parse_cli_actions(&args(&["--swap=0"])).is_err());
+        assert!(parse_cli_actions(&args(&["--swap=1"])).is_err());
+        assert!(parse_cli_actions(&args(&["--swap=10"])).is_err());
+        assert!(parse_cli_actions(&args(&["--swap=abc"])).is_err());
+    }
+
+    #[test]
+    fn unknown_option() {
+        assert!(parse_cli_actions(&args(&["--not-a-flag"])).is_err());
+    }
+
+    #[test]
+    fn trigger_all_named_actions() {
+        assert_eq!(
+            parse_trigger_action("pin_toggle").unwrap(),
+            Action::PinToggle
+        );
+        assert_eq!(parse_trigger_action("escape").unwrap(), Action::Escape);
+        assert_eq!(parse_trigger_action("gather").unwrap(), Action::Gather);
+        assert_eq!(parse_trigger_action("arrange").unwrap(), Action::Arrange);
+        assert_eq!(
+            parse_trigger_action("swap_target_2").unwrap(),
+            Action::Swap { target: 2 }
+        );
+        assert!(parse_trigger_action("nope").is_err());
     }
 }

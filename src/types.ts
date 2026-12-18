@@ -7,16 +7,19 @@ export type AppConfig = {
   primary_monitor_id: string | null;
   swap_within_groups: boolean;
   monitor_order: string[];
-  ignore_fullscreen: boolean;
   run_on_startup: boolean;
   run_as_admin: boolean;
   monitor_groups: Record<string, number>;
+  middle_drag_enabled: boolean;
+  alt_drag_follow_neighbors: boolean;
+  drag_snap_to_work_area: boolean;
+  drag_resize_across_monitors: boolean;
   // v0.2 新規
   pin_hotkey: string;
   escape_hotkey: string;
   gather_hotkey: string;
   arrange_hotkey: string;
-  exclude_minimized: boolean;
+  rule_schema_version: number;
   exclusion_rules: string;
 };
 
@@ -37,6 +40,9 @@ export type WindowUIData = {
     process_name: string;
     class_name: string;
     is_pinned: boolean;
+    is_fullscreen: boolean;
+    is_minimized: boolean;
+    is_maximized: boolean;
     style: number;
     ex_style: number;
 };

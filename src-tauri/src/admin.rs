@@ -1,25 +1,16 @@
-//! 管理者権限・スタートアップ登録・PATH 登録など、Windows シェルとの連携処理
-
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, WPARAM};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Output};
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_SET_VALUE, REG_EXPAND_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, WM_SETTINGCHANGE,
-};
-use std::os::windows::process::CommandExt;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-/// スタートアップ用にタスクスケジューラへ登録するタスク名
-/// （アンインストーラー `nsis/hooks.nsh` でも同じ名前で削除している）
-const AUTOSTART_TASK_NAME: &str = "ChuwitchWindow_AutoStart";
+const STARTUP_TASK: &str = "ChuwitchWindow_AutoStart";
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -75,41 +66,6 @@ fn decode_output_to_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// NUL 終端の UTF-16 文字列に変換する
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// ShellExecuteW でファイルや URL を開く
-fn shell_execute(verb: &str, file: &str, show: SHOW_WINDOW_CMD) -> Result<(), String> {
-    let verb_wide = to_wide(verb);
-    let file_wide = to_wide(file);
-    let res = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb_wide.as_ptr()),
-            PCWSTR(file_wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            show,
-        )
-    };
-    // ShellExecute returns a value greater than 32 on success.
-    if res.0 <= 32 {
-        return Err(format!("ShellExecute failed (code={}): {}", res.0, file));
-    }
-    Ok(())
-}
-
-/// 既定のブラウザで URL を開く。
-/// `cmd /C start` を経由すると `&` を含む URL が途中で切れ、コンソールも一瞬表示されるため使わない。
-pub fn open_url(url: &str) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(format!("Unsupported URL: {}", url));
-    }
-    shell_execute("open", url, SW_SHOWNORMAL)
-}
-
 pub fn is_user_an_admin() -> bool {
     let mut handle: HANDLE = HANDLE::default();
     unsafe {
@@ -123,6 +79,7 @@ pub fn is_user_an_admin() -> bool {
                 size,
                 &mut size,
             );
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
             return result.is_ok() && elevation.TokenIsElevated != 0;
         }
     }
@@ -131,14 +88,34 @@ pub fn is_user_an_admin() -> bool {
 
 pub fn restart_as_admin() -> Result<(), Box<dyn std::error::Error>> {
     let exe_path = std::env::current_exe()?;
-    shell_execute("runas", &exe_path.to_string_lossy(), SW_SHOWNOACTIVATE)
-        .map_err(|_| "Failed to start elevated process")?;
+    request_elevation(&exe_path, |verb, exe| unsafe {
+        let verb: Vec<u16> = verb.encode_wide().chain(Some(0)).collect();
+        let exe: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        ShellExecuteW(
+            HWND::default(),
+            windows::core::PCWSTR::from_raw(verb.as_ptr()),
+            windows::core::PCWSTR::from_raw(exe.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD(SW_SHOWNOACTIVATE.0 as i32),
+        )
+        .0
+    })?;
     std::process::exit(0);
 }
 
-/// schtasks をコンソールウィンドウを出さずに実行する
-fn run_schtasks(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
-    std::process::Command::new("schtasks")
+fn request_elevation(
+    exe: &Path,
+    shell: impl FnOnce(&OsStr, &Path) -> isize,
+) -> Result<(), &'static str> {
+    if shell(OsStr::new("runas"), exe) <= 32 {
+        return Err("Failed to start elevated process");
+    }
+    Ok(())
+}
+
+fn run_schtasks(args: &[&str]) -> std::io::Result<Output> {
+    Command::new("schtasks")
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -146,26 +123,26 @@ fn run_schtasks(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
 
 pub fn sync_admin_startup(enable: bool) -> Result<(), Box<dyn std::error::Error>> {
     let exe_path = std::env::current_exe()?;
+    sync_startup(&exe_path, enable, run_schtasks)
+}
+
+fn sync_startup(
+    exe_path: &Path,
+    enable: bool,
+    mut run_schtasks: impl FnMut(&[&str]) -> std::io::Result<Output>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let path_str = exe_path.to_string_lossy();
+    let task_name = STARTUP_TASK;
 
     if enable {
         // 1. 既存のタスクがあれば削除（エラーは無視）
-        let _ = run_schtasks(&["/Delete", "/F", "/TN", AUTOSTART_TASK_NAME]);
+        let _ = run_schtasks(&["/Delete", "/F", "/TN", task_name]);
 
         // 2. 新規作成
         // /TR 引数はスペースなどの対策として二重引用符で囲んで指定する。自動起動時はGUI非表示パラメータを追加。
         let tr_val = format!("\"{}\" --autostart", path_str);
         let output = run_schtasks(&[
-            "/Create",
-            "/F",
-            "/TN",
-            AUTOSTART_TASK_NAME,
-            "/TR",
-            &tr_val,
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "HIGHEST",
+            "/Create", "/F", "/TN", task_name, "/TR", &tr_val, "/SC", "ONLOGON", "/RL", "HIGHEST",
         ])?;
 
         if !output.status.success() {
@@ -173,24 +150,33 @@ pub fn sync_admin_startup(enable: bool) -> Result<(), Box<dyn std::error::Error>
             let stdout = decode_output_to_string(&output.stdout);
             return Err(format!(
                 "schtasks /Create が失敗しました (exit={}):\nstdout: {}\nstderr: {}",
-                output.status, stdout.trim(), stderr.trim()
-            ).into());
+                output.status,
+                stdout.trim(),
+                stderr.trim()
+            )
+            .into());
         }
     } else {
-        let output = run_schtasks(&["/Delete", "/F", "/TN", AUTOSTART_TASK_NAME])?;
+        let output = run_schtasks(&["/Delete", "/F", "/TN", task_name])?;
 
         if !output.status.success() {
             let stderr = decode_output_to_string(&output.stderr);
             // タスクが見つからない場合のエラーを許容
-            if stderr.contains("見つかりません") || stderr.contains("cannot find") || stderr.contains("not found") {
+            if stderr.contains("見つかりません")
+                || stderr.contains("cannot find")
+                || stderr.contains("not found")
+            {
                 return Ok(());
             }
 
             let stdout = decode_output_to_string(&output.stdout);
             return Err(format!(
                 "schtasks /Delete が失敗しました (exit={}):\nstdout: {}\nstderr: {}",
-                output.status, stdout.trim(), stderr.trim()
-            ).into());
+                output.status,
+                stdout.trim(),
+                stderr.trim()
+            )
+            .into());
         }
     }
     Ok(())
@@ -203,228 +189,340 @@ pub struct AutostartStatus {
     pub registered_path: Option<String>,
 }
 
-/// `schtasks /Query /XML` の出力から、登録されている実行ファイルのパスを取り出す
-fn extract_task_command(xml: &str) -> Option<String> {
-    let start = xml.find("<Command>")? + "<Command>".len();
-    let end = start + xml[start..].find("</Command>")?;
-    let command = xml[start..end]
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&");
-    // Executable path might have quotes, remove them
-    let command = command.trim().replace(['"', '\''], "");
-    if command.is_empty() { None } else { Some(command) }
+pub fn check_autostart_registered() -> Result<AutostartStatus, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    startup_status(&exe, run_schtasks)
 }
 
-pub fn check_autostart_registered() -> Result<AutostartStatus, String> {
-    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
-    let path_str = exe_path.to_string_lossy().to_string();
-
-    let not_registered = AutostartStatus {
+fn startup_status(
+    exe: &Path,
+    run: impl FnOnce(&[&str]) -> std::io::Result<Output>,
+) -> Result<AutostartStatus, String> {
+    let mut status = AutostartStatus {
         is_registered: false,
         is_same_path: false,
         registered_path: None,
     };
-
-    let out = match run_schtasks(&["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"]) {
-        Ok(out) if out.status.success() => out,
-        // Task does not exist or access denied
-        _ => return Ok(not_registered),
+    let Ok(output) = run(&["/Query", "/TN", STARTUP_TASK, "/XML"]) else {
+        return Ok(status);
     };
-    let Some(registered) = extract_task_command(&decode_output_to_string(&out.stdout)) else {
-        return Ok(not_registered);
-    };
+    if !output.status.success() {
+        return Ok(status);
+    }
 
-    Ok(AutostartStatus {
-        is_registered: true,
-        is_same_path: registered.eq_ignore_ascii_case(&path_str),
-        registered_path: Some(registered),
+    let bytes = output.stdout.as_slice();
+    let xml = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(b"<\0") {
+        let units = bytes
+            .strip_prefix(&[0xff, 0xfe])
+            .unwrap_or(bytes)
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect::<Vec<_>>();
+        String::from_utf16_lossy(&units)
+    } else {
+        decode_output_to_string(bytes)
+    };
+    let document = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}').trim())
+        .map_err(|error| format!("スタートアップ設定のXMLを読み取れません: {error}"))?;
+    let command = document
+        .root_element()
+        .children()
+        .find(|node| node.has_tag_name("Actions"))
+        .and_then(|actions| actions.children().find(|node| node.has_tag_name("Exec")))
+        .and_then(|exec| exec.children().find(|node| node.has_tag_name("Command")))
+        .and_then(|command| command.text())
+        .map(|path| path.trim().trim_matches('"'));
+    if let Some(path) = command.filter(|path| !path.is_empty()) {
+        status.is_registered = true;
+        status.is_same_path = path.eq_ignore_ascii_case(&exe.to_string_lossy());
+        status.registered_path = Some(path.to_string());
+    }
+    Ok(status)
+}
+
+#[derive(Clone, Copy)]
+enum PathAction {
+    Register,
+    Query,
+    Unregister,
+}
+
+struct PathStatus {
+    registered: bool,
+    changed: bool,
+}
+
+fn path_command(action: PathAction) -> Result<PathStatus, String> {
+    use winreg::{
+        enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE},
+        RegKey,
+    };
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let bin = exe
+        .parent()
+        .ok_or("実行ファイルの親ディレクトリが見つかりません")?;
+    let current_user = RegKey::predef(HKEY_CURRENT_USER);
+    let environment = match action {
+        PathAction::Register => current_user
+            .create_subkey("Environment")
+            .map(|(key, _)| key),
+        PathAction::Query => current_user.open_subkey_with_flags("Environment", KEY_READ),
+        PathAction::Unregister => {
+            current_user.open_subkey_with_flags("Environment", KEY_READ | KEY_SET_VALUE)
+        }
+    };
+    let environment = match environment {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !matches!(action, PathAction::Register) =>
+        {
+            return Ok(PathStatus {
+                registered: false,
+                changed: false,
+            });
+        }
+        other => other.map_err(|error| error.to_string())?,
+    };
+    let result = update_path(&environment, bin, action).map_err(|error| error.to_string())?;
+    if result.changed {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(windows::core::w!("Environment").as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                100,
+                None,
+            );
+        }
+    }
+    Ok(result)
+}
+
+fn update_path(
+    key: &winreg::RegKey,
+    bin: &Path,
+    action: PathAction,
+) -> std::io::Result<PathStatus> {
+    use winreg::enums::{REG_EXPAND_SZ, REG_SZ};
+    use winreg::types::{FromRegValue, ToRegValue};
+    let existing = match key.get_raw_value("Path") {
+        Ok(value) if matches!(value.vtype, REG_SZ | REG_EXPAND_SZ) => Some(value),
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PATHのレジストリ値が文字列ではありません",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let path = existing
+        .as_ref()
+        .map(String::from_reg_value)
+        .transpose()?
+        .unwrap_or_default();
+    let directory = bin.to_string_lossy();
+    let folded = directory.to_lowercase();
+    let matches = |entry: &str| entry.to_lowercase() == folded;
+    let registered = path.split(';').any(matches);
+    let updated = match action {
+        PathAction::Register if !registered => Some(if path.is_empty() {
+            directory.into_owned()
+        } else {
+            format!("{path};{directory}")
+        }),
+        PathAction::Unregister if registered => Some(
+            path.split(';')
+                .filter(|entry| !matches(entry))
+                .collect::<Vec<_>>()
+                .join(";"),
+        ),
+        _ => None,
+    };
+    if let Some(updated) = updated {
+        let mut value = updated.to_reg_value();
+        if let Some(existing) = existing {
+            value.vtype = existing.vtype;
+        }
+        key.set_raw_value("Path", &value)?;
+        let verified: String = key.get_value("Path")?;
+        return Ok(PathStatus {
+            registered: verified.split(';').any(matches),
+            changed: true,
+        });
+    }
+    Ok(PathStatus {
+        registered,
+        changed: false,
     })
 }
 
-// ------------------------------------
-// ユーザー環境変数 PATH への登録
-// ------------------------------------
-
-/// PATH の 1 要素とディレクトリが同じ場所を指すか（大文字小文字・前後の空白・末尾の `\` を無視）
-fn is_same_dir(entry: &str, dir: &str) -> bool {
-    let normalize = |s: &str| s.trim().trim_end_matches('\\').to_lowercase();
-    !entry.trim().is_empty() && normalize(entry) == normalize(dir)
-}
-
-fn path_contains(path: &str, dir: &str) -> bool {
-    path.split(';').any(|entry| is_same_dir(entry, dir))
-}
-
-fn path_with_entry(path: &str, dir: &str) -> String {
-    if path_contains(path, dir) {
-        return path.to_string();
-    }
-    let path = path.trim_end_matches(';');
-    if path.is_empty() {
-        dir.to_string()
-    } else {
-        format!("{};{}", path, dir)
-    }
-}
-
-fn path_without_entry(path: &str, dir: &str) -> String {
-    path.split(';')
-        .filter(|entry| !is_same_dir(entry, dir))
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-/// HKCU 配下の文字列値を、`%USERPROFILE%` などを展開しないまま値の型ごと読み出す。値が無ければ `None`。
-fn read_reg_string(subkey: PCWSTR, value_name: PCWSTR) -> Result<Option<(String, REG_VALUE_TYPE)>, String> {
-    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
-    let mut value_type = REG_VALUE_TYPE::default();
-    let mut size: u32 = 0;
-    unsafe {
-        if let Err(e) = RegGetValueW(HKEY_CURRENT_USER, subkey, value_name, flags, Some(&mut value_type), None, Some(&mut size)) {
-            if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() {
-                return Ok(None);
-            }
-            return Err(e.to_string());
-        }
-        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey,
-            value_name,
-            flags,
-            Some(&mut value_type),
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
-        .map_err(|e| e.to_string())?;
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Ok(Some((String::from_utf16_lossy(&buf[..len]), value_type)))
-    }
-}
-
-/// HKCU 配下の既存キーへ文字列値を書き込む
-fn write_reg_string(subkey: PCWSTR, value_name: PCWSTR, value: &str, value_type: REG_VALUE_TYPE) -> Result<(), String> {
-    let data: Vec<u8> = to_wide(value).into_iter().flat_map(u16::to_le_bytes).collect();
-    unsafe {
-        let mut key = HKEY::default();
-        RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_SET_VALUE, &mut key).map_err(|e| e.to_string())?;
-        let result = RegSetValueExW(key, value_name, 0, value_type, Some(&data));
-        let _ = RegCloseKey(key);
-        result.map_err(|e| e.to_string())
-    }
-}
-
-/// ユーザー環境変数 Path（`HKCU\Environment`）を値の型ごと読み出す。
-/// .NET の `[Environment]::SetEnvironmentVariable` は `%USERPROFILE%` 等を展開済みの REG_SZ で
-/// 書き戻してしまうため、レジストリを直接読み書きして値と型をそのまま保つ。
-fn read_user_path() -> Result<(String, REG_VALUE_TYPE), String> {
-    let value = read_reg_string(w!("Environment"), w!("Path"))
-        .map_err(|e| format!("ユーザー環境変数 Path の読み取りに失敗しました: {}", e))?;
-    // ユーザー PATH 未定義なら新規作成扱い
-    Ok(value.unwrap_or((String::new(), REG_EXPAND_SZ)))
-}
-
-fn write_user_path(value: &str, value_type: REG_VALUE_TYPE) -> Result<(), String> {
-    write_reg_string(w!("Environment"), w!("Path"), value, value_type)
-        .map_err(|e| format!("ユーザー環境変数 Path の書き込みに失敗しました: {}", e))?;
-    // 起動中のエクスプローラー等へ環境変数の変更を通知する（新しく開くターミナルに反映される）
-    unsafe {
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(0),
-            LPARAM(w!("Environment").as_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            5000,
-            None,
-        );
-    }
-    Ok(())
-}
-
-fn exe_dir() -> Result<String, String> {
-    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
-    let bin_dir = exe_path.parent().ok_or("Failed to get parent directory")?;
-    Ok(bin_dir.to_string_lossy().into_owned())
-}
-
 pub fn register_to_path() -> Result<(), String> {
-    let dir = exe_dir()?;
-    let (path, value_type) = read_user_path()?;
-    if path_contains(&path, &dir) {
-        return Ok(());
-    }
-    write_user_path(&path_with_entry(&path, &dir), value_type)
+    let status = path_command(PathAction::Register)?;
+    status
+        .registered
+        .then_some(())
+        .ok_or_else(|| "PATHへの追加を確認できません".to_string())
 }
 
 pub fn check_path_registered() -> Result<bool, String> {
-    let dir = exe_dir()?;
-    let (path, _) = read_user_path()?;
-    Ok(path_contains(&path, &dir))
+    path_command(PathAction::Query).map(|status| status.registered)
 }
 
 pub fn unregister_from_path() -> Result<(), String> {
-    let dir = exe_dir()?;
-    let (path, value_type) = read_user_path()?;
-    if !path_contains(&path, &dir) {
-        return Ok(());
-    }
-    write_user_path(&path_without_entry(&path, &dir), value_type)
+    let status = path_command(PathAction::Unregister)?;
+    (!status.registered)
+        .then_some(())
+        .ok_or_else(|| "PATHからの解除を確認できません".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::process::ExitStatusExt;
 
-    const DIR: &str = r"C:\Program Files\ChuwitchWindow";
-
-    #[test]
-    fn test_path_contains_ignores_case_and_trailing_separator() {
-        assert!(path_contains(r"C:\a;c:\program files\chuwitchwindow\;C:\b", DIR));
-        assert!(path_contains(r" C:\Program Files\ChuwitchWindow ", DIR));
-        assert!(!path_contains(r"C:\Program Files\ChuwitchWindow2;C:\b", DIR));
-        assert!(!path_contains("", DIR));
+    fn output(code: u32, stdout: Vec<u8>, stderr: &[u8]) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout,
+            stderr: stderr.to_vec(),
+        }
     }
 
     #[test]
-    fn test_path_with_entry_appends_once() {
-        assert_eq!(path_with_entry("", DIR), DIR);
-        assert_eq!(path_with_entry(r"%USERPROFILE%\bin;", DIR), format!(r"%USERPROFILE%\bin;{}", DIR));
-        // 登録済みなら変更しない
-        let registered = format!(r"C:\a;{}", DIR);
-        assert_eq!(path_with_entry(&registered, DIR), registered);
+    fn startup_registration_and_removal_read_back_an_isolated_scheduler() {
+        let exe = Path::new(r"C:\検証 fixture\chuwitchwindow.exe");
+        let mut scheduled = None::<String>;
+        let mut scheduler = |args: &[&str]| {
+            assert!(args.windows(2).any(|pair| pair == ["/TN", STARTUP_TASK]));
+            Ok(match args[0] {
+                "/Create" => {
+                    assert_eq!(&args[6..], &["/SC", "ONLOGON", "/RL", "HIGHEST"]);
+                    let command = args[5]
+                        .strip_prefix('"')
+                        .unwrap()
+                        .strip_suffix("\" --autostart")
+                        .unwrap();
+                    scheduled = Some(command.to_string());
+                    output(0, vec![], b"")
+                }
+                "/Delete" => {
+                    if scheduled.take().is_some() {
+                        output(0, vec![], b"")
+                    } else {
+                        output(1, vec![], b"not found")
+                    }
+                }
+                "/Query" => {
+                    if let Some(command) = &scheduled {
+                        let xml = format!(
+                            r#"<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions><Exec><Command>&quot;{command}&quot;</Command><Arguments>--autostart</Arguments></Exec></Actions></Task>"#
+                        );
+                        let bytes = [0xfeff]
+                            .into_iter()
+                            .chain(xml.encode_utf16())
+                            .flat_map(u16::to_le_bytes)
+                            .collect();
+                        output(0, bytes, b"")
+                    } else {
+                        output(1, vec![], b"not found")
+                    }
+                }
+                other => panic!("不明なタスク操作 {other}"),
+            })
+        };
+        assert!(!startup_status(exe, &mut scheduler).unwrap().is_registered);
+        sync_startup(exe, true, &mut scheduler).unwrap();
+        let status = startup_status(exe, &mut scheduler).unwrap();
+        assert!(status.is_registered && status.is_same_path);
+        assert_eq!(status.registered_path.as_deref(), exe.to_str());
+        let conflict = startup_status(Path::new(r"C:\別配置.exe"), &mut scheduler).unwrap();
+        assert!(conflict.is_registered && !conflict.is_same_path);
+        sync_startup(exe, false, &mut scheduler).unwrap();
+        assert!(!startup_status(exe, &mut scheduler).unwrap().is_registered);
+        sync_startup(exe, false, &mut scheduler).unwrap();
+        assert!(sync_startup(exe, true, |_| Ok(output(1, vec![], b"access denied"))).is_err());
     }
 
     #[test]
-    fn test_path_without_entry_keeps_other_entries_unexpanded() {
-        let path = format!(r"%USERPROFILE%\bin;{}\;C:\b", DIR.to_lowercase());
-        assert_eq!(path_without_entry(&path, DIR), r"%USERPROFILE%\bin;C:\b");
-    }
-
-    #[test]
-    fn test_path_entry_with_quote_in_dir() {
-        // 旧実装（PowerShell 文字列への埋め込み）では ' を含むパスでスクリプトが壊れていた
-        let dir = r"C:\Users\O'Brien\ChuwitchWindow";
-        let added = path_with_entry(r"C:\a", dir);
-        assert!(path_contains(&added, dir));
-        assert_eq!(path_without_entry(&added, dir), r"C:\a");
-    }
-
-    #[test]
-    fn test_extract_task_command() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task><Actions Context="Author"><Exec>
-  <Command>"C:\Program Files\R&amp;D\chuwitchwindow.exe"</Command>
-  <Arguments>--autostart</Arguments>
-</Exec></Actions></Task>"#;
-        assert_eq!(
-            extract_task_command(xml).as_deref(),
-            Some(r"C:\Program Files\R&D\chuwitchwindow.exe")
+    fn path_registration_round_trips_in_a_separate_registry_key() {
+        use winreg::{
+            enums::{HKEY_CURRENT_USER, REG_EXPAND_SZ},
+            types::ToRegValue,
+            RegKey,
+        };
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let name = format!(r"Software\ChuwitchWindow.CliFixture-{}", std::process::id());
+        let (key, disposition) = root.create_subkey(&name).unwrap();
+        assert_eq!(disposition, winreg::enums::REG_CREATED_NEW_KEY);
+        struct Cleanup<'a>(&'a RegKey, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete_subkey(self.1);
+            }
+        }
+        let cleanup = Cleanup(&root, &name);
+        let initial = r"%SYSTEMROOT%;C:\Other";
+        let mut seed = initial.to_reg_value();
+        seed.vtype = REG_EXPAND_SZ;
+        key.set_raw_value("Path", &seed).unwrap();
+        let bin = Path::new(r"C:\検証 ' fixture");
+        assert!(
+            !update_path(&key, bin, PathAction::Query)
+                .unwrap()
+                .registered
         );
-        assert_eq!(extract_task_command("<Task></Task>"), None);
-        assert_eq!(extract_task_command("<Command></Command>"), None);
+        let added = update_path(&key, bin, PathAction::Register).unwrap();
+        assert!(added.registered && added.changed);
+        assert!(
+            !update_path(&key, bin, PathAction::Register)
+                .unwrap()
+                .changed
+        );
+        assert!(
+            update_path(&key, bin, PathAction::Query)
+                .unwrap()
+                .registered
+        );
+        let value: String = key.get_value("Path").unwrap();
+        assert_eq!(value, format!("{initial};{}", bin.display()));
+        assert_eq!(key.get_raw_value("Path").unwrap().vtype, REG_EXPAND_SZ);
+        let removed = update_path(&key, bin, PathAction::Unregister).unwrap();
+        assert!(!removed.registered && removed.changed);
+        assert_eq!(key.get_raw_value("Path").unwrap(), seed);
+        key.set_value("Path", &7u32).unwrap();
+        assert_eq!(
+            update_path(&key, bin, PathAction::Register)
+                .err()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::InvalidData,
+        );
+        assert_eq!(key.get_value::<u32, _>("Path").unwrap(), 7);
+        drop(key);
+        drop(cleanup);
+        assert!(root.open_subkey(&name).is_err());
+    }
+
+    #[test]
+    fn elevation_request_uses_runas_and_recognizes_failure_without_elevating() {
+        let exe = Path::new(r"C:\検証 fixture\chuwitchwindow.exe");
+        for (result, accepted) in [(33, true), (32, false), (5, false)] {
+            assert_eq!(
+                request_elevation(exe, |verb, actual| {
+                    assert_eq!(verb, OsStr::new("runas"));
+                    assert_eq!(actual, exe);
+                    result
+                })
+                .is_ok(),
+                accepted
+            );
+        }
     }
 }

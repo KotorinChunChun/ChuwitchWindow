@@ -5,7 +5,7 @@
 use tauri::AppHandle;
 use tracing::info;
 
-use crate::{admin, arrange, config, hotkey, logger, monitor, pin};
+use crate::{admin, arrange, config, hotkey, logger, logic, monitor, pin};
 
 // ------------------------------------
 // データ構造
@@ -19,6 +19,9 @@ pub struct WindowUIData {
     pub process_name: String,
     pub class_name: String,
     pub is_pinned: bool,
+    pub is_fullscreen: bool,
+    pub is_minimized: bool,
+    pub is_maximized: bool,
     pub style: u32,
     pub ex_style: u32,
 }
@@ -34,7 +37,25 @@ pub fn js_debug_log(message: String) {
 
 #[tauri::command]
 pub fn open_url(url: String) -> Result<(), String> {
-    admin::open_url(&url)
+    const REPOSITORY: &str = "https://github.com/KotorinChunChun/ChuwitchWindow";
+    let parsed = tauri::Url::parse(&url).map_err(|error| error.to_string())?;
+    if parsed.as_str() != REPOSITORY && parsed.as_str() != format!("{REPOSITORY}/releases") {
+        return Err("ChuwitchWindowの公式リンクだけを開けます。".into());
+    }
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let target: Vec<u16> = parsed.as_str().encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(HWND::default(), w!("open"), PCWSTR(target.as_ptr()),
+            PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if result.0 <= 32 {
+        return Err(format!("既定のブラウザーを開けませんでした（{}）。", result.0));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -44,7 +65,8 @@ pub fn get_config() -> config::AppConfig {
 
 #[tauri::command]
 pub fn save_config(new_config: config::AppConfig) -> Result<(), String> {
-    config::save_config(&new_config)?;
+    config::save_config(&new_config);
+    crate::alt_drag::configure(&new_config);
     hotkey::reload_hotkeys();
     // 注意: スタートアップ登録の同期はフロントエンドから直接 sync_admin_startup を呼ぶ
     Ok(())
@@ -64,7 +86,9 @@ pub fn clear_app_logs_cmd() -> Result<(), String> {
 pub fn reset_config_cmd() -> Result<config::AppConfig, String> {
     config::reset_config();
     hotkey::reload_hotkeys();
-    Ok(config::load_config())
+    let config = config::load_config();
+    crate::alt_drag::configure(&config);
+    Ok(config)
 }
 
 #[tauri::command]
@@ -93,6 +117,21 @@ pub fn get_all_monitors_cmd() -> Vec<monitor::MonitorInfo> {
 }
 
 #[tauri::command]
+pub fn trigger_action(action: String, app: AppHandle) {
+    if action == "rotate_cw" {
+        logic::handle_rotate(&app, true);
+    } else if action == "rotate_ccw" {
+        logic::handle_rotate(&app, false);
+    } else if action == "undo" {
+        logic::handle_undo(&app);
+    } else if action.starts_with("swap_target_") {
+        if let Ok(target_num) = action.replace("swap_target_", "").parse::<u32>() {
+            logic::handle_swap_target(&app, target_num);
+        }
+    }
+}
+
+#[tauri::command]
 pub fn check_hotkey_conflict_cmd(hotkey_str: String) -> bool {
     hotkey::check_hotkey_conflict(hotkey_str)
 }
@@ -104,18 +143,24 @@ pub fn set_recording_state_cmd(is_recording: bool) {
 
 #[tauri::command]
 pub fn get_window_list_cmd() -> Vec<WindowUIData> {
-    crate::window::get_target_windows(false, false)
-        .into_iter()
-        .map(|w| WindowUIData {
-            is_pinned: pin::is_pinned(w.hwnd),
+    let mut result = Vec::new();
+    let wins = crate::window::get_target_windows();
+    
+    for w in wins {
+        result.push(WindowUIData {
             hwnd: w.hwnd,
             title: w.title,
             process_name: w.process_name,
             class_name: w.class_name,
+            is_pinned: pin::is_pinned(w.hwnd),
+            is_fullscreen: w.is_fullscreen,
+            is_minimized: w.is_minimized,
+            is_maximized: w.is_maximized,
             style: w.style,
             ex_style: w.ex_style,
-        })
-        .collect()
+        });
+    }
+    result
 }
 
 #[tauri::command]
@@ -137,8 +182,7 @@ pub fn exec_arrange_cmd(arrange_type: String, app: AppHandle) {
         arrange::ArrangeType::Grid
     });
 
-    // ポップアップ表示時に記憶したモニターを対象にする
-    arrange::handle_arrange(&app, typ, arrange::take_target_hmonitor());
+    arrange::handle_arrange(&app, typ);
     crate::hide_arrange_window(&app);
 }
 
@@ -152,9 +196,9 @@ pub fn export_config_cmd(path: String) -> Result<(), String> {
 #[tauri::command]
 pub fn import_config_cmd(path: String) -> Result<config::AppConfig, String> {
     let json = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let new_config: config::AppConfig = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    config::save_config(&new_config)?;
-    hotkey::reload_hotkeys();
+    let (new_config, _) = config::parse_config_json(&json).map_err(|e| e.to_string())?;
+    config::save_config(&new_config);
+    crate::alt_drag::configure(&new_config);
     Ok(new_config)
 }
 

@@ -1,50 +1,85 @@
 pub mod action;
 pub mod admin;
+mod alt_drag;
 pub mod arrange;
+mod layout;
 pub mod commands;
 pub mod config;
 pub mod history;
 pub mod hotkey;
 pub mod hotplug;
-pub mod layout;
 pub mod logger;
 pub mod logic;
+mod management;
 pub mod monitor;
 pub mod pin;
 pub mod rule;
 pub mod tray;
 pub mod window;
+mod window_title;
+
+#[cfg(test)]
+pub mod test_support;
 
 use tauri::{AppHandle, Manager};
+use window_title::WindowTitle;
 
-/// 他のウィンドウの裏に隠れていても確実に前面へ出してフォーカスする
-pub(crate) fn bring_to_front(window: &tauri::WebviewWindow) {
-    let _ = window.show();
+pub fn show_main_window(app: &AppHandle) {
+    let _ = open_main_window(app);
+}
+
+fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
+    ensure_settings_window(
+        app.get_webview_window("main"),
+        || {
+            tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .inner_size(800.0, 600.0)
+            .resizable(true)
+            .maximized(true)
+            .visible(false)
+            .build()
+        },
+        |window| {
+            window.set_title(&WindowTitle::create(""))?;
+            present_settings_window(window)
+        },
+    )
+}
+
+fn ensure_settings_window<W, E>(
+    existing: Option<W>,
+    create: impl FnOnce() -> Result<W, E>,
+    present: impl FnOnce(&W) -> Result<(), E>,
+) -> Result<(), E> {
+    let window = match existing {
+        Some(window) => window,
+        None => create()?,
+    };
+    present(&window)
+}
+
+fn present_settings_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    window.show()?;
     let _ = window.unminimize();
     let _ = window.set_always_on_top(true);
     let _ = window.set_always_on_top(false);
     let _ = window.set_focus();
+    Ok(())
 }
 
-pub fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        bring_to_front(&window);
-    } else {
-        // ウィンドウが存在しなければ再生成
-        if let Ok(window) = tauri::WebviewWindowBuilder::new(
-            app,
-            "main",
-            tauri::WebviewUrl::App("index.html".into())
-        )
-        .title("ChuwitchWindow 設定")
-        .inner_size(800.0, 600.0)
-        .resizable(true)
-        .visible(true)
-        .build() {
-            bring_to_front(&window);
-            // maximizedはビルド後に適用させる必要がある場合があるため
-            let _ = window.maximize();
-        }
+fn should_close_webview(
+    label: &str,
+    event: &tauri::WindowEvent,
+    is_minimized: impl FnOnce() -> bool,
+) -> bool {
+    match event {
+        tauri::WindowEvent::Focused(false) => label == "arrange",
+        tauri::WindowEvent::Resized(_) => label == "main" && is_minimized(),
+        _ => false,
     }
 }
 
@@ -53,7 +88,11 @@ const ARRANGE_WINDOW_WIDTH: f64 = 1200.0;
 const ARRANGE_WINDOW_HEIGHT: f64 = 400.0;
 
 /// モニター領域の中心にウィンドウを配置するための左上座標を計算する
-fn calc_center_position(monitor: &crate::monitor::MonitorInfo, width: f64, height: f64) -> (f64, f64) {
+fn calc_center_position(
+    monitor: &crate::monitor::MonitorInfo,
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
     let center_x = monitor.monitor_area.left as f64
         + (monitor.monitor_area.right - monitor.monitor_area.left) as f64 / 2.0;
     let center_y = monitor.monitor_area.top as f64
@@ -65,8 +104,7 @@ pub fn show_arrange_window(app: &AppHandle) {
     // ウィンドウを表示する「前」に対象モニターを記憶する。
     // この時点では arrange ウィンドウがまだ最前面でないため、
     // GetForegroundWindow() が正しいユーザーのウィンドウを指している。
-    let active_monitor = get_active_monitor_info();
-    if let Some(monitor) = &active_monitor {
+    if let Some(monitor) = get_active_monitor_info() {
         arrange::set_target_hmonitor(monitor.hmonitor);
     }
 
@@ -75,8 +113,9 @@ pub fn show_arrange_window(app: &AppHandle) {
         let _ = window.set_focus();
 
         // 中心に移動させる処理
-        if let Some(monitor) = &active_monitor {
-            let (x, y) = calc_center_position(monitor, ARRANGE_WINDOW_WIDTH, ARRANGE_WINDOW_HEIGHT);
+        if let Some(monitor) = get_active_monitor_info() {
+            let (x, y) =
+                calc_center_position(&monitor, ARRANGE_WINDOW_WIDTH, ARRANGE_WINDOW_HEIGHT);
             let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
                 x: x as i32,
                 y: y as i32,
@@ -90,9 +129,9 @@ pub fn show_arrange_window(app: &AppHandle) {
         let mut builder = tauri::WebviewWindowBuilder::new(
             app,
             "arrange",
-            tauri::WebviewUrl::App("index.html#arrange".into())
+            tauri::WebviewUrl::App("index.html#arrange".into()),
         )
-        .title("ChuwitchWindow 整列選択")
+        .title(WindowTitle::create("整列選択"))
         .inner_size(ARRANGE_WINDOW_WIDTH, ARRANGE_WINDOW_HEIGHT)
         .decorations(false)
         .always_on_top(true)
@@ -100,8 +139,9 @@ pub fn show_arrange_window(app: &AppHandle) {
         .resizable(false)
         .center();
 
-        if let Some(monitor) = &active_monitor {
-            let (x, y) = calc_center_position(monitor, ARRANGE_WINDOW_WIDTH, ARRANGE_WINDOW_HEIGHT);
+        if let Some(monitor) = get_active_monitor_info() {
+            let (x, y) =
+                calc_center_position(&monitor, ARRANGE_WINDOW_WIDTH, ARRANGE_WINDOW_HEIGHT);
             builder = builder.position(x, y);
         }
 
@@ -109,11 +149,26 @@ pub fn show_arrange_window(app: &AppHandle) {
     }
 }
 
-/// フォアグラウンドウィンドウが表示されているモニターの情報を返す
+// ------------------------------------
+// ArrangePopup 用のユーティリティ関数
+// ------------------------------------
 fn get_active_monitor_info() -> Option<crate::monitor::MonitorInfo> {
-    let monitors = crate::monitor::get_all_monitors();
-    let idx = crate::monitor::get_active_monitor_index(&monitors)?;
-    monitors.into_iter().nth(idx)
+    unsafe {
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let hwnd = GetForegroundWindow();
+        if hwnd.0 == 0 {
+            return None;
+        }
+
+        let hmonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+        let monitors = crate::monitor::get_all_monitors();
+        monitors
+            .into_iter()
+            .find(|m| m.hmonitor == hmonitor.0 as isize)
+    }
 }
 
 pub fn hide_arrange_window(app: &AppHandle) {
@@ -122,16 +177,22 @@ pub fn hide_arrange_window(app: &AppHandle) {
     }
 }
 
-
 /// CLI引数をディスパッチする共通関数。
 /// 引数の中にアクションコマンドが含まれていれば実行し、1つでも実行したら true を返す。
-fn dispatch_cli_action(app: &AppHandle, args: &[String]) -> bool {
-    let mut matched = false;
-    for action in args.iter().filter_map(|arg| action::Action::from_cli_arg(arg)) {
-        action::execute(app, action);
-        matched = true;
-    }
-    matched
+fn dispatch_cli_action(
+    app: &AppHandle,
+    args: &[String],
+) -> Result<bool, crate::action::ParseError> {
+    crate::action::dispatch_cli_action(app, args)
+}
+
+fn hidden_launch(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--startup" | "--autostart" | "--hidden" | "--hide" | "-hide"
+        )
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -142,25 +203,32 @@ pub fn run() {
             let args: Vec<String> = std::env::args().collect();
             tracing::info!("App starting with args: {:?}", args);
 
-            if dispatch_cli_action(app.handle(), &args) {
-                // ワンショット実行の場合は常駐せずに即終了
-                app.handle().exit(0);
-                return Ok(());
+            match dispatch_cli_action(app.handle(), &args) {
+                Ok(true) => {
+                    // ワンショット実行の場合は常駐せずに即終了
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!("CLI引数の解析に失敗しました: {}", error.message);
+                    eprintln!("{}", error.message);
+                    app.handle().exit(1);
+                    return Ok(());
+                }
             }
 
             hotplug::start_hotplug_listener(app.handle().clone());
             hotkey::init(app.handle().clone());
-            let _ = tray::setup_tray(app.handle());
+            alt_drag::init(&config::load_config());
+            tray::setup_tray(app.handle())?;
 
-            // 引数に --autostart, --hide, -hide が含まれていない場合のみウィンドウを表示（GUIからの通常起動）
-            let hidden = args.iter().any(|arg| matches!(arg.as_str(), "--autostart" | "--hide" | "-hide"));
-            if !hidden {
-                crate::show_main_window(app.handle());
-            } else {
-                // 自動起動・非表示時はメインウィンドウを破棄してメモリ削減
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.close();
-                }
+            if !hidden_launch(&args) {
+                open_main_window(app.handle())?;
+            }
+            // 管理窓口の失敗で単体利用を妨げず、親には準備完了を返さない。
+            if let Err(error) = management::start(app.handle().clone(), &args) {
+                tracing::warn!("管理窓口を開始できませんでした: {error}");
             }
             Ok(())
         })
@@ -168,8 +236,14 @@ pub fn run() {
             tracing::info!("Received IPC args from secondary instance: {:?}", args);
 
             // CLIコマンドでなければ通常のGUI呼出とみなしてメイン画面を表示
-            if !dispatch_cli_action(app, &args) {
-                crate::show_main_window(app);
+            match dispatch_cli_action(app, &args) {
+                Ok(true) => {}
+                Ok(false) if !hidden_launch(&args) => crate::show_main_window(app),
+                Ok(false) => {}
+                Err(error) => {
+                    // 第二インスタンスの不正な引数で常駐中の本体を終了させない。
+                    tracing::error!("第二インスタンスのCLI引数を拒否しました: {}", error.message);
+                }
             }
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -185,6 +259,7 @@ pub fn run() {
             commands::sync_admin_startup,
             commands::check_autostart_registered_cmd,
             commands::get_all_monitors_cmd,
+            commands::trigger_action,
             commands::check_hotkey_conflict_cmd,
             commands::set_recording_state_cmd,
             commands::reset_config_cmd,
@@ -203,39 +278,76 @@ pub fn run() {
             commands::js_debug_log,
         ])
         .on_window_event(|window, event| {
-            match event {
-                tauri::WindowEvent::CloseRequested { .. } => {
-                    // 何もしなければそのままWindowがClose（破棄）される
-                }
-                tauri::WindowEvent::Destroyed => {
-                    // ショートカット入力の録画中に設定画面を閉じられても、ホットキーが無効のまま残らないようにする
-                    if window.label() == "main" {
-                        hotkey::set_recording_state(false);
-                    }
-                }
-                tauri::WindowEvent::Focused(focused) => {
-                    // フォーカスが外れた場合、ArrangePopupなら破棄してメモリを解放する
-                    if !focused && window.label() == "arrange" {
-                        let _ = window.close();
-                    }
-                }
-                tauri::WindowEvent::Resized(_) => {
-                    if window.label() == "main" {
-                        if window.is_minimized().unwrap_or(false) {
-                            let _ = window.close(); // 最小化時に破棄
-                        }
-                    }
-                }
-                _ => {}
+            if should_close_webview(window.label(), event, || {
+                window.is_minimized().unwrap_or(false)
+            }) {
+                let _ = window.close();
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app_handle, event| {
-            // 全ウィンドウが閉じられただけ（code: None）なら常駐を続ける。
-            // app.exit() による明示的な終了（ワンショット実行・トレイの「終了」）は止めない。
-            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+        .run(|_app_handle, event| match event {
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } => {
                 api.prevent_exit();
             }
+            _ => {}
         });
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    fn settings_window_is_created_and_reused_by_the_window_controller() {
+        let mut presented = Vec::new();
+        ensure_settings_window(
+            None,
+            || Ok::<_, ()>(1),
+            |id| {
+                presented.push(*id);
+                Ok(())
+            },
+        )
+        .unwrap();
+        ensure_settings_window(
+            Some(1),
+            || unreachable!(),
+            |id| {
+                presented.push(*id);
+                Ok::<_, ()>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(presented, [1, 1]);
+        assert_eq!(
+            ensure_settings_window(None::<u32>, || Err("creation failed"), |_| unreachable!()),
+            Err("creation failed")
+        );
+    }
+
+    #[test]
+    fn settings_minimize_and_arrange_focus_loss_request_window_close() {
+        let resize = tauri::WindowEvent::Resized(tauri::PhysicalSize::new(800, 600));
+        assert!(should_close_webview("main", &resize, || true));
+        assert!(!should_close_webview("main", &resize, || false));
+        assert!(!should_close_webview("arrange", &resize, || unreachable!()));
+        assert!(should_close_webview(
+            "arrange",
+            &tauri::WindowEvent::Focused(false),
+            || unreachable!()
+        ));
+        assert!(!should_close_webview(
+            "main",
+            &tauri::WindowEvent::Focused(false),
+            || unreachable!()
+        ));
+        assert!(!should_close_webview(
+            "arrange",
+            &tauri::WindowEvent::Focused(true),
+            || unreachable!()
+        ));
+    }
 }

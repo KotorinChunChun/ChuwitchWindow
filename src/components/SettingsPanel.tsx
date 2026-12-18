@@ -5,6 +5,7 @@ import { ShieldAlert, Keyboard } from "lucide-react";
 import { cn } from "../lib/utils";
 import { invoke } from "@tauri-apps/api/core";
 import { save, open } from "@tauri-apps/plugin-dialog";
+import { hasManagedExclusion, setManagedExclusion, type ManagedExclusion } from "../lib/ruleUtils";
 
 export function SettingsPanel({
     config,
@@ -100,6 +101,11 @@ export function SettingsPanel({
         onChange({ ...config, ...updates });
     };
 
+    const updateManagedExclusion = (managed: ManagedExclusion, enabled: boolean) => {
+        const exclusionRules = setManagedExclusion(config.exclusion_rules, managed, enabled);
+        updateConfig({ exclusion_rules: exclusionRules });
+    };
+
     return (
         <div className="flex-1 rounded-2xl bg-slate-900/40 border border-slate-800 backdrop-blur-sm p-6 overflow-y-auto">
             <div className="flex flex-col lg:flex-row gap-8">
@@ -148,6 +154,33 @@ export function SettingsPanel({
                         <h3 className="text-xl font-medium text-slate-200 mb-4 border-b border-slate-800 pb-2">動作設定</h3>
                         <div className="space-y-4">
                             <ToggleOption
+                                label="中ボタンドラッグでウィンドウを移動"
+                                tooltip="修飾キーを押さずに、タイトルバーを中ボタンでドラッグします。ウィンドウ内の中クリックはアプリが処理します。"
+                                checked={config.middle_drag_enabled}
+                                onChange={(v) => updateConfig({ middle_drag_enabled: v })}
+                            />
+                            <ToggleOption
+                                label="隣接ウィンドウを吸着して一緒に移動"
+                                tooltip="ドラッグ開始時に面積の50%以上が見えている隣接ウィンドウを最大8枚までまとめます。グループのタイトルバーを中クリックすると全体が前面に出ます。"
+                                checked={config.alt_drag_follow_neighbors}
+                                disabled={!config.middle_drag_enabled}
+                                onChange={(v) => updateConfig({ alt_drag_follow_neighbors: v })}
+                            />
+                            <ToggleOption
+                                label="ドラッグ時に作業領域の端へ吸着"
+                                tooltip="ウィンドウまたはグループの外周が、タスクバーを除く作業領域の端から20物理ピクセル以内に近づくと吸着します。"
+                                checked={config.drag_snap_to_work_area}
+                                disabled={!config.middle_drag_enabled}
+                                onChange={(v) => updateConfig({ drag_snap_to_work_area: v })}
+                            />
+                            <ToggleOption
+                                label="解像度の異なるモニターでサイズを調整"
+                                tooltip="別の解像度のモニターでドラッグを終えると、移動先の作業領域に合わせてサイズを調整します。"
+                                checked={config.drag_resize_across_monitors}
+                                disabled={!config.middle_drag_enabled}
+                                onChange={(v) => updateConfig({ drag_resize_across_monitors: v })}
+                            />
+                            <ToggleOption
                                 label="グループ内で入れ替えを行う"
                                 description="ONの場合、増加・減少方向へのシフト時に同じグループのモニタ間のみで入れ替えを行います"
                                 checked={config.swap_within_groups}
@@ -155,16 +188,19 @@ export function SettingsPanel({
                             />
                             <ToggleOption
                                 label="フルスクリーンウィンドウを移動対象から除外"
-                                description="ゲームなどのフルスクリーンウィンドウは移動対象から外します"
-                                checked={config.ignore_fullscreen}
-                                onChange={(v) => updateConfig({ ignore_fullscreen: v })}
+                                description="ゲームなどの全画面ウィンドウを除外します。リモートデスクトップ（mstsc*.exe）は例外として移動します"
+                                checked={hasManagedExclusion(config.exclusion_rules, "fullscreen")}
+                                onChange={(v) => updateManagedExclusion("fullscreen", v)}
                             />
                             <ToggleOption
                                 label="最小化ウィンドウを移動対象から除外"
                                 description="最小化されているウィンドウを移動対象から外すことで、パフォーマンスが向上します"
-                                checked={config.exclude_minimized}
-                                onChange={(v) => updateConfig({ exclude_minimized: v })}
+                                checked={hasManagedExclusion(config.exclusion_rules, "minimized")}
+                                onChange={(v) => updateManagedExclusion("minimized", v)}
                             />
+                            <div className="px-1 text-xs text-slate-500">
+                                これらのトグルは「除外リスト」の対応するJSONルールを直接追加・削除します。
+                            </div>
                         </div>
                     </section>
 
@@ -353,14 +389,17 @@ export function SettingsPanel({
     );
 }
 
-function ToggleOption({ label, description, checked, disabled, onChange }: { label: string; description?: string; checked: boolean; disabled?: boolean; onChange: (v: boolean) => void }) {
+function ToggleOption({ label, description, tooltip, checked, disabled, onChange }: { label: string; description?: string; tooltip?: string; checked: boolean; disabled?: boolean; onChange: (v: boolean) => void }) {
     return (
-        <div className={cn("flex items-center justify-between p-4 bg-slate-900/50 rounded-xl border border-slate-800", disabled && "opacity-50 grayscale")}>
+        <div title={tooltip} className={cn("flex items-center justify-between p-4 bg-slate-900/50 rounded-xl border border-slate-800", disabled && "opacity-50 grayscale")}>
             <div className="pr-4">
                 <div className="text-base font-medium text-slate-200">{label}</div>
                 {description && <div className="text-sm text-slate-500 mt-1">{description}</div>}
             </div>
             <button
+                role="switch"
+                aria-label={label}
+                aria-checked={checked}
                 disabled={disabled}
                 onClick={() => !disabled && onChange(!checked)}
                 className={cn(

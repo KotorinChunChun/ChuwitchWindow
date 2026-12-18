@@ -1,4 +1,9 @@
-﻿# GitHub Release Script for ChuwitchWindow
+# ChuwitchWindow の Release ビルド、配布物生成、GitHub 公開を行う。
+# このスクリプトの実行は外部公開の明示指示がある場合に限る。
+
+$ErrorActionPreference = "Stop"
+$projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+Push-Location $projectRoot
 
 # 1. バージョン情報を Cargo.toml から取得
 $cargoToml = Get-Content "src-tauri/Cargo.toml" -Raw
@@ -46,7 +51,8 @@ if (Test-Path $exePath) {
     Copy-Item $exePath "$releaseDir/ChuwitchWindow.exe"
 }
 else {
-    Write-Warning "実行ファイルが見つかりません: $exePath"
+    Write-Error "実行ファイルが見つかりません: $exePath"
+    exit 1
 }
 
 # インストーラー (NSIS)
@@ -64,7 +70,8 @@ else {
         Copy-Item $foundInstaller.FullName $setupDestPath
     }
     else {
-        Write-Warning "インストーラーが見つかりません: $installerPath"
+        Write-Error "インストーラーが見つかりません: $installerPath"
+        exit 1
     }
 }
 
@@ -108,11 +115,13 @@ if ($ghAvailable) {
                 Write-Host "GitHub リリースアセットを正常に更新しました: $tagName" -ForegroundColor Green
             }
             else {
-                Write-Warning "GitHub リリースアセットの更新に失敗しました。"
+                Write-Error "GitHub リリースアセットの更新に失敗しました。"
+                exit 1
             }
         }
         else {
             Write-Host "リリースの更新をスキップしました。" -ForegroundColor Gray
+            exit 0
         }
     }
     else {
@@ -122,12 +131,28 @@ if ($ghAvailable) {
             Write-Host "GitHub リリースを正常に作成しました: $tagName" -ForegroundColor Green
         }
         else {
-            Write-Warning "GitHub リリースの作成に失敗しました。認証（gh auth login）を確認してください。"
+            Write-Error "GitHub リリースの作成に失敗しました。認証（gh auth login）を確認してください。"
+            exit 1
         }
     }
 }
 else {
-    Write-Host "GitHub CLI (gh) が見つからないため、GitHub へのアップロードはスキップしました。" -ForegroundColor Gray
+    Write-Error "GitHub CLI (gh) が見つからないため、公開できません。"
+    exit 1
 }
 
+# 7. リリースパッケージを release/Publish へ移動
+$publishDir = "release/Publish"
+if (-not (Test-Path $publishDir)) {
+    New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
+}
 
+Write-Host "Moving release files to $publishDir..." -ForegroundColor Yellow
+if (Test-Path $zipFile) {
+    Move-Item -Path $zipFile -Destination $publishDir -Force
+}
+if (Test-Path $setupDestPath) {
+    Move-Item -Path $setupDestPath -Destination $publishDir -Force
+}
+Write-Host "Files successfully moved to $publishDir" -ForegroundColor Green
+Pop-Location

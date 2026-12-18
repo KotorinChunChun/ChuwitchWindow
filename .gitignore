@@ -37,13 +37,25 @@ src-tauri/err.txt
 
 # Application Specific
 data/
-src-tauri/icons/
+src-tauri/icons/*
+!src-tauri/icons/32x32.png
+!src-tauri/icons/128x128.png
+!src-tauri/icons/128x128@2x.png
+!src-tauri/icons/icon.icns
+!src-tauri/icons/icon.ico
+
+# 開発資料と運用スクリプトは追跡する。
+# 非公開資料とプロジェクト外の一時制作物だけを除外する。
+/dev/private/
+/dev/temp/
 
 メモ.md
 build_error.log
 src-tauri/build_error_monitor.txt
 build_test/
-release/
+/release/
+*.pfx
+*.p12
 *.pptx
 build_err.txt
 build_stderr.txt
@@ -59,3 +71,4 @@ src-tauri/build_v02.txt
 test_out.txt
 test_result.txt
 *.log
+/dev/history/*/logs/

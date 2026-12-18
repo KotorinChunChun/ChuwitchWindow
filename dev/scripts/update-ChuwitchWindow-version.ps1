@@ -1,11 +1,17 @@
 param (
-    [Parameter(Mandatory=$true)]
+    [Parameter(Mandatory = $true)]
     [string]$NewVersion
 )
 
-$RootDir = $PSScriptRoot + "\.."
+if ($NewVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "バージョンは MAJOR.MINOR.PATCH 形式で指定してください: $NewVersion"
+}
+
+$Today = Get-Date -Format "yyyy.MM.dd"
+$RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 
 Write-Host "Updating version to: $NewVersion" -ForegroundColor Cyan
+Write-Host "Date: $Today" -ForegroundColor Cyan
 
 # 1. Cargo.toml
 $CargoFile = "$RootDir\src-tauri\Cargo.toml"
@@ -28,4 +34,16 @@ if (Test-Path $PackageFile) {
     Write-Host "Updated: package.json"
 }
 
-Write-Host "Version update complete!" -ForegroundColor Green
+# 4. package-lock.json は package.json と整合させる
+Push-Location $RootDir
+try {
+    npm install --package-lock-only --ignore-scripts
+    if ($LASTEXITCODE -ne 0) {
+        throw "package-lock.json の更新に失敗しました。"
+    }
+}
+finally {
+    Pop-Location
+}
+
+Write-Host "バージョン更新が完了しました。" -ForegroundColor Green
