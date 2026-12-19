@@ -1,6 +1,6 @@
 use crate::monitor::MonitorRect;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, GWL_STYLE, HWND_TOP,
@@ -47,36 +47,54 @@ impl MoveAction {
     }
 }
 
-#[derive(Clone)]
+struct Entry {
+    operation: &'static str,
+    actions: Vec<MoveAction>,
+}
+
+#[derive(Clone, Default)]
 pub struct HistoryState {
-    undo_stack: Arc<Mutex<VecDeque<Vec<MoveAction>>>>,
+    undo_stack: Arc<Mutex<VecDeque<Entry>>>,
+    on_change: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl HistoryState {
     pub fn new() -> Self {
-        Self {
-            undo_stack: Arc::default(),
-        }
+        Self::default()
     }
 
-    pub fn push(&self, actions: Vec<MoveAction>) {
+    pub fn on_change(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_change.set(Box::new(notify));
+    }
+
+    pub fn latest(&self) -> Option<(&'static str, usize)> {
+        self.undo_stack.lock().unwrap().back().map(|entry| (entry.operation, entry.actions.len()))
+    }
+
+    pub fn push(&self, operation: &'static str, actions: Vec<MoveAction>) {
         if actions.is_empty() {
             return;
         }
         let mut stack = self.undo_stack.lock().unwrap();
-        stack.push_back(actions);
+        stack.push_back(Entry { operation, actions });
         if stack.len() > 50 {
             stack.pop_front();
         }
         tracing::debug!("History pushed: total undo levels = {}", stack.len());
+        drop(stack);
+        if let Some(notify) = self.on_change.get() {
+            notify();
+        }
     }
 
     pub fn pop(&self) -> Option<Vec<MoveAction>> {
         let mut stack = self.undo_stack.lock().unwrap();
-        let res = stack.pop_back();
-        if res.is_some() {
-            tracing::debug!("History popped: remaining levels = {}", stack.len());
+        let entry = stack.pop_back()?;
+        tracing::debug!("History popped: remaining levels = {}", stack.len());
+        drop(stack);
+        if let Some(notify) = self.on_change.get() {
+            notify();
         }
-        res
+        Some(entry.actions)
     }
 }

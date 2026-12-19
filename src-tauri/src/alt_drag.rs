@@ -381,7 +381,7 @@ fn run_gesture(gesture: &Gesture, groups: &mut Vec<Vec<WindowKey>>, history: &Hi
         &ENABLED,
         |point| monitor_area(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }),
     );
-    history.push(moves);
+    history.push("中ボタン移動", moves);
 }
 
 fn move_group(
@@ -656,7 +656,7 @@ mod tests {
             true,
         );
         let history = HistoryState::new();
-        history.push([&fixed_before, &flexible_before].map(|window| {
+        history.push("中ボタン移動", [&fixed_before, &flexible_before].map(|window| {
             let target = window.apply_placement(&placement).unwrap();
             MoveAction::tracked(window.hwnd.0, window.pid, window.raw.clone(), target)
         }).into());
@@ -677,7 +677,7 @@ mod tests {
         let original = DragWindow::new(kept.0).unwrap();
         let wrong = rect(-14000, -14000, -13600, -13740);
         let history = HistoryState::new();
-        history.push(vec![
+        history.push("中ボタン移動", vec![
             MoveAction::tracked(kept.0.0, original.pid, original.raw.clone(), wrong.clone()),
             MoveAction::tracked(closed.0.0, window_pid(closed.0), wrong.clone(), wrong),
         ]);
@@ -748,7 +748,7 @@ mod tests {
         };
         let mut groups = Vec::new();
         let history = HistoryState::new();
-        history.push(move_group(
+        history.push("中ボタン移動", move_group(
             &gesture,
             Vec::from(members),
             None,

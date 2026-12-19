@@ -267,7 +267,7 @@ fn apply_arrangement(history: &HistoryState, targets: &[WindowInfo], area: &Moni
             }
         }
     }
-    history.push(actions);
+    history.push("整列", actions);
 }
 
 fn intersect(r1: &MonitorRect, r2: &MonitorRect) -> bool {

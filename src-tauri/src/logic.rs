@@ -108,6 +108,7 @@ fn move_between(
 // --- App Logic ---
 
 pub(crate) struct MonitorMovementPlan {
+    operation: &'static str,
     monitors: Vec<MonitorInfo>,
     windows: Vec<Vec<WindowInfo>>,
     routes: Vec<(usize, usize)>,
@@ -139,7 +140,7 @@ impl MonitorMovementPlan {
             })
         }).collect();
         move_between(&self.windows, &self.monitors, self.routes);
-        history.push(actions);
+        history.push(self.operation, actions);
     }
 }
 
@@ -152,6 +153,13 @@ pub(crate) fn plan_monitor_movement(
     pinned: impl Fn(isize) -> bool,
 ) -> MonitorMovementPlan {
     let mut report = PlacementPlan::default();
+    let operation = match action {
+        Action::Rotate { .. } => "巡回移動",
+        Action::Swap { .. } => "入れ替え",
+        Action::Escape => "一斉退避",
+        Action::Gather => "一極集中",
+        _ => unreachable!("モニター間移動の操作が必要です"),
+    };
     let routes = if monitors.len() < 2 { Vec::new() } else {
         match action {
             Action::Rotate { clockwise } => {
@@ -185,7 +193,7 @@ pub(crate) fn plan_monitor_movement(
             for window in windows { report.skip(window, "outsideOperation"); }
         }
     }
-    MonitorMovementPlan { monitors, windows: by_monitor, routes, report }
+    MonitorMovementPlan { operation, monitors, windows: by_monitor, routes, report }
 }
 
 fn run_movement(app: &tauri::AppHandle, action: Action) {
@@ -391,7 +399,7 @@ mod tests {
             (vec![(0, escape_destination(&monitors, 0).unwrap())], [-13900, -13800]),
             (gather_routes(2, 0).collect(), [-15900, -15800]),
         ] {
-            history.push(windows.iter().map(|window| {
+            history.push("巡回移動", windows.iter().map(|window| {
                 MoveAction::new(window.hwnd, window.rect.clone(), window.rect.clone())
             }).collect());
             move_between(&by_monitor, &monitors, routes);

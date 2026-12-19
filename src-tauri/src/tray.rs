@@ -6,6 +6,7 @@ use tauri::{
 
 #[derive(Clone, Copy)]
 enum TrayAction {
+    Undo,
     OpenSettings,
     FocusSettings,
     Restart,
@@ -14,6 +15,7 @@ enum TrayAction {
 
 fn menu_action(id: &str) -> Option<TrayAction> {
     match id {
+        "undo" => Some(TrayAction::Undo),
         "settings" => Some(TrayAction::OpenSettings),
         "restart" => Some(TrayAction::Restart),
         "quit" => Some(TrayAction::Quit),
@@ -32,10 +34,12 @@ fn click_action(button: MouseButton, double_click: bool) -> Option<TrayAction> {
 fn run_action(
     action: Option<TrayAction>,
     show_settings: impl FnOnce(bool),
+    undo: impl FnOnce(),
     restart: impl FnOnce(),
     quit: impl FnOnce(),
 ) {
     match action {
+        Some(TrayAction::Undo) => undo(),
         Some(TrayAction::OpenSettings) => show_settings(true),
         Some(TrayAction::FocusSettings) => show_settings(false),
         Some(TrayAction::Restart) => restart(),
@@ -52,13 +56,57 @@ fn show_settings(app: &AppHandle, create: bool) {
     }
 }
 
+struct UndoMenu {
+    item: MenuItem<tauri::Wry>,
+    hotkey: std::sync::Mutex<String>,
+}
+
+fn undo_label(latest: Option<(&str, usize)>, hotkey: &str) -> String {
+    let mut label = "元に戻す".to_owned();
+    if let Some((operation, count)) = latest {
+        label.push_str(&format!("（{operation}・{count}件）"));
+    }
+    if !hotkey.trim().is_empty() {
+        label.push_str(&format!("  {}", hotkey.trim().replace('&', "&&")));
+    }
+    label
+}
+
+fn refresh_undo(app: &AppHandle) {
+    let menu = app.state::<UndoMenu>();
+    let latest = app.state::<crate::history::HistoryState>().latest();
+    let label = undo_label(latest, &menu.hotkey.lock().unwrap());
+    if let Err(error) = menu.item.set_text(label).and_then(|_| menu.item.set_enabled(latest.is_some())) {
+        tracing::warn!("元に戻すメニューの更新に失敗しました: {error}");
+    }
+}
+
+pub fn update_undo_hotkey(app: &AppHandle, hotkey: &str) {
+    if let Some(menu) = app.try_state::<UndoMenu>() {
+        *menu.hotkey.lock().unwrap() = hotkey.to_owned();
+        refresh_undo(app);
+    }
+}
+
 pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let undo = MenuItem::with_id(app, "undo", "元に戻す", false, None::<&str>)?;
     let settings_i =
         MenuItem::with_id(app, "settings", "ChuwitchWindowの設定", true, None::<&str>)?;
     let restart_i = MenuItem::with_id(app, "restart", "再起動", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&settings_i, &restart_i, &quit_i])?;
+    let menu = Menu::with_items(app, &[&undo, &settings_i, &restart_i, &quit_i])?;
+    app.manage(UndoMenu {
+        item: undo,
+        hotkey: std::sync::Mutex::new(crate::config::load_config().undo_hotkey),
+    });
+    let handle = app.clone();
+    app.state::<crate::history::HistoryState>().on_change(move || {
+        // ドラッグの処理スレッドからは更新を予約し、表示時点の履歴を読む。
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || refresh_undo(&app));
+    });
+    refresh_undo(app);
 
     let icon = app.default_window_icon().cloned().unwrap();
 
@@ -71,6 +119,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             run_action(
                 menu_action(event.id.as_ref()),
                 |create| show_settings(app, create),
+                || crate::logic::handle_undo(app),
                 || app.restart(),
                 || std::process::exit(0),
             );
@@ -86,6 +135,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 |create| show_settings(tray.app_handle(), create),
                 || unreachable!(),
                 || unreachable!(),
+                || unreachable!(),
             );
         })
         .build(app)?;
@@ -99,10 +149,35 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn undo_menu_tracks_batches_and_shortcut_without_consuming_history() {
+        use crate::history::{HistoryState, MoveAction};
+        let history = HistoryState::new();
+        assert_eq!(undo_label(history.latest(), ""), "元に戻す");
+        let rect = crate::test_support::rect(0, 0, 400, 300);
+        let movement = MoveAction::new(1, rect.clone(), rect.clone());
+        history.push("巡回移動", vec![movement.clone(), movement.clone()]);
+        history.clone().push("整列", vec![movement]);
+        history.push("一斉退避", vec![]);
+        assert_eq!(undo_label(history.latest(), "Ctrl+U"), "元に戻す（整列・1件）  Ctrl+U");
+        assert_eq!(history.pop().unwrap().len(), 1);
+        assert_eq!(history.latest(), Some(("巡回移動", 2)));
+        assert_eq!(history.pop().unwrap().len(), 2);
+        assert!(history.latest().is_none());
+        for id in 1..=51 {
+            history.push("巡回移動", vec![MoveAction::new(id, rect.clone(), rect.clone())]);
+        }
+        for id in (2..=51).rev() {
+            assert_eq!(history.pop().unwrap()[0].hwnd, id);
+        }
+        assert!(history.latest().is_none());
+    }
+
+    #[test]
     fn tray_input_opens_settings_and_routes_restart_and_quit() {
         let window = Cell::new(false);
         let presentations = Cell::new(0);
         let restart = Cell::new(0);
+        let undo = Cell::new(0);
         let quit = Cell::new(0);
         let send = |action| {
             run_action(
@@ -113,6 +188,7 @@ mod tests {
                         presentations.set(presentations.get() + 1);
                     }
                 },
+                || undo.set(undo.get() + 1),
                 || restart.set(restart.get() + 1),
                 || quit.set(quit.get() + 1),
             )
@@ -120,6 +196,8 @@ mod tests {
         send(click_action(MouseButton::Right, true));
         send(click_action(MouseButton::Left, false));
         send(menu_action("unknown"));
+        send(menu_action("undo"));
+        assert_eq!(undo.get(), 1);
         assert!(!window.get());
         send(click_action(MouseButton::Left, true));
         assert!(window.get());

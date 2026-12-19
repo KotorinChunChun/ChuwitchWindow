@@ -64,8 +64,9 @@ pub fn get_config() -> config::AppConfig {
 }
 
 #[tauri::command]
-pub fn save_config(new_config: config::AppConfig) -> Result<(), String> {
+pub fn save_config(app: AppHandle, new_config: config::AppConfig) -> Result<(), String> {
     config::save_config(&new_config);
+    crate::tray::update_undo_hotkey(&app, &new_config.undo_hotkey);
     crate::alt_drag::configure(&new_config);
     hotkey::reload_hotkeys();
     // 注意: スタートアップ登録の同期はフロントエンドから直接 sync_admin_startup を呼ぶ
@@ -83,11 +84,12 @@ pub fn clear_app_logs_cmd() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn reset_config_cmd() -> Result<config::AppConfig, String> {
+pub fn reset_config_cmd(app: AppHandle) -> Result<config::AppConfig, String> {
     config::reset_config();
     hotkey::reload_hotkeys();
     let config = config::load_config();
     crate::alt_drag::configure(&config);
+    crate::tray::update_undo_hotkey(&app, &config.undo_hotkey);
     Ok(config)
 }
 
@@ -200,10 +202,11 @@ pub fn export_config_cmd(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn import_config_cmd(path: String) -> Result<config::AppConfig, String> {
+pub fn import_config_cmd(app: AppHandle, path: String) -> Result<config::AppConfig, String> {
     let json = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let (new_config, _) = config::parse_config_json(&json).map_err(|e| e.to_string())?;
     config::save_config(&new_config);
+    crate::tray::update_undo_hotkey(&app, &new_config.undo_hotkey);
     crate::alt_drag::configure(&new_config);
     Ok(new_config)
 }
