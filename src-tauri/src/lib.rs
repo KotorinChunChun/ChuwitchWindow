@@ -260,6 +260,7 @@ pub fn run() {
             commands::sync_admin_startup,
             commands::check_autostart_registered_cmd,
             commands::get_all_monitors_cmd,
+            commands::rotation_routes_cmd,
             commands::trigger_action,
             commands::check_hotkey_conflict_cmd,
             commands::set_recording_state_cmd,

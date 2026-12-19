@@ -118,6 +118,19 @@ pub fn get_all_monitors_cmd() -> Vec<monitor::MonitorInfo> {
     monitor::get_all_monitors()
 }
 
+/// 構成図のスナップショットだけで巡回先を計算する。実際の窓は列挙しない。
+#[tauri::command]
+pub fn rotation_routes_cmd(
+    mut monitors: Vec<monitor::MonitorInfo>,
+    order: Vec<String>,
+    groups: Option<std::collections::HashMap<String, u8>>,
+) -> Vec<(u32, u32)> {
+    logic::rotation_routes(&mut monitors, &order, groups.as_ref(), true)
+        .into_iter()
+        .map(|(from, to)| (monitors[from].display_number, monitors[to].display_number))
+        .collect()
+}
+
 #[tauri::command]
 pub fn trigger_action(action: String, app: AppHandle) {
     if action == "rotate_cw" {

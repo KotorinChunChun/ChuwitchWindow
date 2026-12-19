@@ -59,6 +59,19 @@ pub fn group_windows_by_monitor(
     windows_by_monitor
 }
 
+pub(crate) fn rotation_routes(
+    monitors: &mut [MonitorInfo],
+    order: &[String],
+    groups: Option<&HashMap<String, u8>>,
+    clockwise: bool,
+) -> Vec<(usize, usize)> {
+    if monitors.len() < 2 {
+        return Vec::new();
+    }
+    sort_rotation_monitors(monitors, order);
+    rotate_routes(monitors, groups, clockwise)
+}
+
 fn rotate_routes(
     monitors: &[MonitorInfo],
     groups: Option<&HashMap<String, u8>>,
@@ -163,9 +176,8 @@ pub(crate) fn plan_monitor_movement(
     let routes = if monitors.len() < 2 { Vec::new() } else {
         match action {
             Action::Rotate { clockwise } => {
-                sort_rotation_monitors(&mut monitors, &config.monitor_order);
                 let groups = config.swap_within_groups.then_some(&config.monitor_groups);
-                rotate_routes(&monitors, groups, clockwise)
+                rotation_routes(&mut monitors, &config.monitor_order, groups, clockwise)
             }
             Action::Swap { target } => {
                 monitors.sort_by_key(|monitor| monitor.monitor_area.left);
@@ -342,6 +354,35 @@ mod tests {
             (3, 2, (1000, 295, 400, 118)),
         ]);
         println!("配置計画（窓ID、移動先、X・Y・幅・高さ） {placements:?}");
+    }
+
+    #[test]
+    fn map_uses_the_same_destinations_as_both_rotation_directions() {
+        let mut displays = dual_setup();
+        for number in 3..=4 {
+            let mut screen = monitor_1920(&format!("M{number}"), 0);
+            screen.display_number = number;
+            screen.monitor_area = rect(0, -1080 * (number as i32 - 2), 1920, -1080 * (number as i32 - 3));
+            displays.push(screen);
+        }
+        let order = vec!["M3".to_owned(), "M2".to_owned(), "M1".to_owned()];
+        let groups = HashMap::from([("M4".into(), 1)]);
+        let preview = crate::commands::rotation_routes_cmd(displays.clone(), order.clone(), Some(groups.clone()));
+        assert_eq!(preview, [(3, 2), (2, 1), (1, 3)]);
+        for clockwise in [true, false] {
+            let config = AppConfig {
+                monitor_order: order.clone(), monitor_groups: groups.clone(), swap_within_groups: true,
+                ..AppConfig::default()
+            };
+            let plan = plan_monitor_movement(Action::Rotate { clockwise }, vec![], displays.clone(), None, &config, |_| false);
+            for (source, destination) in plan.routes {
+                let from = plan.monitors[source].display_number;
+                let to = plan.monitors[destination].display_number;
+                assert!(preview.contains(&if clockwise { (from, to) } else { (to, from) }));
+            }
+        }
+        assert_eq!(crate::commands::rotation_routes_cmd(dual_setup(), vec![], None), [(1, 2), (2, 1)]);
+        assert!(crate::commands::rotation_routes_cmd(vec![displays.remove(0)], vec![], None).is_empty());
     }
 
     #[test]

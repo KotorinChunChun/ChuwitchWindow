@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { MonitorInfo, AppConfig } from "../types";
 
 const GROUP_COLORS: Record<number, { fill: string, stroke: string }> = {
@@ -9,8 +10,44 @@ const GROUP_COLORS: Record<number, { fill: string, stroke: string }> = {
     5: { fill: "fill-pink-900/40", stroke: "stroke-pink-500" },
 };
 
+type Route = [number, number];
+
+function direction(from: MonitorInfo, to: MonitorInfo) {
+    const a = from.monitor_area;
+    const b = to.monitor_area;
+    const dx = b.left + b.right - a.left - a.right;
+    const dy = b.top + b.bottom - a.top - a.bottom;
+    return ["→", "↘", "↓", "↙", "←", "↖", "↑", "↗"][(Math.round(Math.atan2(dy, dx) * 4 / Math.PI) + 8) % 8];
+}
+
+function rotationHint(source: MonitorInfo, monitors: MonitorInfo[], routes: Route[]) {
+    const nextId = routes.find(([from]) => from === source.display_number)?.[1];
+    const previousId = routes.find(([, to]) => to === source.display_number)?.[0];
+    const next = monitors.find(m => m.display_number === nextId);
+    const previous = monitors.find(m => m.display_number === previousId);
+    if (!next || !previous) return "巡回先なし";
+    const target = (m: MonitorInfo) => `${direction(source, m)} ${m.display_number}`;
+    return next === previous
+        ? `前・次 ${target(next)}`
+        : `前 ${target(previous)}　次 ${target(next)}`;
+}
+
 export function MonitorMap({ monitors, config, onChange }: { monitors: MonitorInfo[], config: AppConfig, onChange: (c: AppConfig) => void }) {
     const [selectedMonitor, setSelectedMonitor] = useState<string | null>(null);
+    const [hovered, setHovered] = useState<string | null>(null);
+    const [focused, setFocused] = useState<string | null>(null);
+    const [routes, setRoutes] = useState<Route[] | null>(null);
+    const groups = config.swap_within_groups ? config.monitor_groups : null;
+
+    useEffect(() => {
+        let active = true;
+        setRoutes(null);
+        if (monitors.length < 2) return;
+        invoke<Route[]>("rotation_routes_cmd", { monitors, order: config.monitor_order, groups })
+            .then(result => { if (active) setRoutes(result); })
+            .catch(() => { if (active) setRoutes(null); });
+        return () => { active = false; };
+    }, [monitors, config.monitor_order, groups]);
 
     // Compute sorted monitors to determine rank
     const orderedMonitors = useMemo(() => {
@@ -77,12 +114,14 @@ export function MonitorMap({ monitors, config, onChange }: { monitors: MonitorIn
                 className="w-full h-full max-h-full max-w-full"
                 preserveAspectRatio="xMidYMid meet"
             >
-                {monitors.map((m, i) => {
+                {monitors.map(m => {
                     const w = m.monitor_area.right - m.monitor_area.left;
                     const h = m.monitor_area.bottom - m.monitor_area.top;
                     const isPrimary = config.primary_monitor_id ? m.name === config.primary_monitor_id : m.is_primary;
                     const groupId = config.monitor_groups[m.name] || 0;
                     const rank = orderedMonitors.findIndex(om => om.name === m.name) + 1;
+                    const hint = routes && rotationHint(m, monitors, routes);
+                    const showHint = hint && (hovered ?? focused) === m.name;
 
                     const handleMonitorClick = (e: React.MouseEvent) => {
                         e.stopPropagation();
@@ -106,7 +145,22 @@ export function MonitorMap({ monitors, config, onChange }: { monitors: MonitorIn
                     }
 
                     return (
-                        <g key={i} onClick={handleMonitorClick} className="cursor-pointer hover:opacity-90 transition-opacity">
+                        <g key={m.name} role="button" tabIndex={0}
+                            aria-label={`モニター ${m.display_number}${hint ? `、${hint}` : ""}`}
+                            onMouseEnter={() => setHovered(m.name)} onMouseLeave={() => setHovered(null)}
+                            onFocus={() => {
+                                setHovered(null);
+                                setFocused(m.name);
+                            }}
+                            onBlur={() => setFocused(null)}
+                            onKeyDown={event => {
+                                if (event.key === "Enter" || event.key === " ") {
+                                    event.preventDefault();
+                                    setSelectedMonitor(m.name);
+                                }
+                                if (event.key === "Escape") setSelectedMonitor(null);
+                            }}
+                            onClick={handleMonitorClick} className="cursor-pointer hover:opacity-90 transition-opacity">
                             {/* Screen background (内側に枠線を収める) */}
                             <rect
                                 x={m.monitor_area.left + monitorStrokeW / 2}
@@ -165,10 +219,10 @@ export function MonitorMap({ monitors, config, onChange }: { monitors: MonitorIn
                                 y={m.monitor_area.top + h / 2 + fontRes * 4}
                                 textAnchor="middle"
                                 alignmentBaseline="middle"
-                                className="fill-slate-500 font-mono pointer-events-none"
-                                fontSize={fontRes}
+                                className={showHint ? "fill-white font-bold pointer-events-none" : "fill-slate-500 font-mono pointer-events-none"}
+                                fontSize={showHint ? Math.min(h * 0.08, w / 12, fontSub * 1.3) : fontRes}
                             >
-                                {w}x{h}
+                                {showHint ? hint : `${w}x${h}`}
                             </text>
 
                             {/* Rank Badge */}

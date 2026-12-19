@@ -9,6 +9,7 @@ commands.allow = [
     "restart_as_admin",
     "sync_admin_startup",
     "get_all_monitors_cmd",
+    "rotation_routes_cmd",
     "trigger_action",
     "check_hotkey_conflict_cmd",
     "set_recording_state_cmd",
