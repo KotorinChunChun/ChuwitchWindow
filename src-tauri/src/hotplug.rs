@@ -1,16 +1,16 @@
 use crate::config::AppConfig;
 use crate::monitor::{get_all_monitors, owning_monitor_index, MonitorInfo, MonitorRect};
-use crate::window::{get_target_windows, visible_frame, window_process_id, WindowInfo};
+use crate::window::{get_target_windows, read_rectangle, visible_frame, window_process_id, WindowInfo};
 use std::cell::RefCell;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, IsIconic,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsIconic,
     IsWindowVisible, IsZoomed, KillTimer, RegisterClassW, SetTimer, SetWindowPos, TranslateMessage,
     DBT_DEVNODES_CHANGED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
@@ -205,12 +205,6 @@ struct PendingMove {
     hwnd: isize,
     pid: u32,
     expected: MonitorRect,
-}
-
-fn read_rectangle(hwnd: HWND) -> Option<MonitorRect> {
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
-    Some(rect.into())
 }
 
 impl RecoveryMove {
@@ -453,6 +447,8 @@ mod tests {
     }
 
     fn test_recovery(operation: &str) {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
         let fixture = test_window(WS_CAPTION | WS_SYSMENU, -15800, -15850);
         let already_recovered = test_window(WS_CAPTION | WS_SYSMENU, -15700, -15550);
         for hwnd in [fixture.0, already_recovered.0] {

@@ -32,10 +32,10 @@ $isolation = [ordered]@{
 }
 $requiredCases = [ordered]@{
     Drag = @('middle_input_from_title_moves_test_group_and_client_click_reaches_window', 'cross_monitor_drop_moves_fixed_window_without_resizing_it', 'raises_all_group_members_above_another_window_without_moving_them', 'group_undo_skips_a_closed_window')
-    MonitorMovement = @('move_actions_apply_coordinates_and_undo_restores_test_windows', 'plans_placement_for_two_sample_displays_without_touching_windows', 'movement_preview_reports_routes_and_exclusion_reasons', 'dry_run_accepts_only_explicit_placement_commands')
+    MonitorMovement = @('move_actions_apply_coordinates_and_undo_restores_test_windows', 'plans_placement_for_two_sample_displays_without_touching_windows', 'movement_preview_reports_routes_and_exclusion_reasons', 'dry_run_accepts_only_explicit_placement_commands', 'map_uses_the_same_destinations_as_both_rotation_directions', 'tooltip_counts_only_source_exclusions_and_distinguishes_failed_moves')
     Arrange = @('all_arrange_modes_apply_expected_rectangles_to_test_windows', 'plans_grid_on_selected_sample_display_without_touching_windows')
     Hotkeys = @('isolated_key_events_dispatch_each_action_and_skip_release_and_recording')
-    Desktop = @('settings_window_is_created_and_reused_by_the_window_controller', 'settings_minimize_and_arrange_focus_loss_request_window_close', 'tray_input_opens_settings_and_routes_restart_and_quit', 'display_change_message_notifies_the_application_without_changing_monitors', 'display_change_burst_triggers_only_one_recovery', 'disconnect_recovery_moves_only_stranded_windows_and_preserves_fixed_size')
+    Desktop = @('settings_window_is_created_and_reused_by_the_window_controller', 'settings_minimize_and_arrange_focus_loss_request_window_close', 'tray_input_opens_settings_and_routes_restart_and_quit', 'undo_menu_tracks_batches_and_shortcut_without_consuming_history', 'display_change_message_notifies_the_application_without_changing_monitors', 'display_change_burst_triggers_only_one_recovery', 'disconnect_recovery_moves_only_stranded_windows_and_preserves_fixed_size')
     Platform = @('startup_registration_and_removal_read_back_an_isolated_scheduler', 'path_registration_round_trips_in_a_separate_registry_key', 'elevation_request_uses_runas_and_recognizes_failure_without_elevating')
 }
 if ($List) {

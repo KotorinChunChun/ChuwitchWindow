@@ -27,15 +27,18 @@ fn select_movable_windows(
     rules: &crate::rule::RuleNode,
     is_pinned: impl Fn(isize) -> bool,
     report: &mut PlacementPlan,
+    mut on_skip: impl FnMut(&WindowInfo, SkipReason),
 ) -> Vec<WindowInfo> {
     windows.into_iter().filter(|window| {
         if is_pinned(window.hwnd) {
             report.skip(window, "pinned");
+            on_skip(window, SkipReason::Pinned);
             tracing::info!("Excluded by Pin: {} ({})", window.title, window.hwnd);
             return false;
         }
         if crate::rule::is_excluded(window, rules) {
             report.skip(window, "excludedRule");
+            on_skip(window, SkipReason::Rule);
             tracing::info!("Excluded by Rule: {} ({})", window.title, window.hwnd);
             return false;
         }
@@ -106,21 +109,52 @@ fn gather_routes(monitor_count: usize, active: usize) -> impl Iterator<Item = (u
     (0..monitor_count).filter(move |source| *source != active).map(move |source| (source, active))
 }
 
-fn move_between(
-    windows: &[Vec<WindowInfo>],
-    monitors: &[MonitorInfo],
-    routes: impl IntoIterator<Item = (usize, usize)>,
-) {
-    for (source, destination) in routes {
-        if !windows[source].is_empty() {
-            move_windows(&windows[source], &monitors[source], &monitors[destination]);
+// --- App Logic ---
+
+enum SkipReason {
+    Pinned,
+    Rule,
+}
+
+#[derive(Default, Debug)]
+struct MovementResult {
+    moved: usize,
+    pinned: usize,
+    excluded: usize,
+    failed: usize,
+    unknown: usize,
+    no_destination: bool,
+}
+
+impl MovementResult {
+    fn record_destination(&mut self, observed: Option<usize>, destination: usize) {
+        match observed {
+            Some(index) if index == destination => self.moved += 1,
+            Some(_) => self.failed += 1,
+            None => self.unknown += 1,
         }
+    }
+
+    fn tooltip(&self, operation: &str) -> Option<String> {
+        if self.no_destination {
+            return Some(format!("ChuwitchWindow\n{operation}・移動先なし"));
+        }
+        let reasons = [
+            ("ピン留め", self.pinned), ("除外設定", self.excluded),
+            ("移動失敗", self.failed), ("位置未確認", self.unknown),
+        ].into_iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(name, count)| format!("{name} {count}件"))
+            .collect::<Vec<_>>();
+        if reasons.is_empty() {
+            return None;
+        }
+        Some(format!("ChuwitchWindow\n{operation}・{}件移動\n{}", self.moved, reasons.join("／")))
     }
 }
 
-// --- App Logic ---
-
 pub(crate) struct MonitorMovementPlan {
+    result: MovementResult,
     operation: &'static str,
     monitors: Vec<MonitorInfo>,
     windows: Vec<Vec<WindowInfo>>,
@@ -146,14 +180,26 @@ impl MonitorMovementPlan {
         self.report
     }
 
-    fn apply(self, history: &HistoryState) {
-        let actions = self.routes.iter().flat_map(|(source, _)| {
-            self.windows[*source].iter().map(|window| {
-                MoveAction::new(window.hwnd, window.rect.clone(), window.rect.clone())
-            })
-        }).collect();
-        move_between(&self.windows, &self.monitors, self.routes);
+    fn apply(mut self, history: &HistoryState) -> MovementResult {
+        use windows::Win32::Foundation::HWND;
+        let mut actions = Vec::new();
+        for (source, destination) in self.routes {
+            let windows = &self.windows[source];
+            move_windows(windows, &self.monitors[source], &self.monitors[destination]);
+            for window in windows {
+                let Some(actual) = crate::window::read_rectangle(HWND(window.hwnd)) else {
+                    self.result.unknown += 1;
+                    continue;
+                };
+                self.result.record_destination(owning_monitor_index(&actual, &self.monitors), destination);
+                // 一部だけ動いた窓も元に戻せるよう、実際に変化した座標を記録する。
+                if actual != window.rect {
+                    actions.push(MoveAction::new(window.hwnd, window.rect.clone(), actual));
+                }
+            }
+        }
         history.push(self.operation, actions);
+        self.result
     }
 }
 
@@ -195,7 +241,17 @@ pub(crate) fn plan_monitor_movement(
     };
 
     let rules = crate::rule::parse_rules(&config.exclusion_rules);
-    let selected = select_movable_windows(windows, &rules, pinned, &mut report);
+    let mut result = MovementResult { no_destination: routes.is_empty(), ..Default::default() };
+    let selected = select_movable_windows(windows, &rules, pinned, &mut report, |window, reason| {
+        // 退避・集約などで操作に参加しない画面の除外は利用者に通知しない。
+        let source = owning_monitor_index(&window.rect, &monitors).unwrap_or(0);
+        if routes.iter().any(|&(from, _)| from == source) {
+            match reason {
+                SkipReason::Pinned => result.pinned += 1,
+                SkipReason::Rule => result.excluded += 1,
+            }
+        }
+    });
     let by_monitor = group_windows_by_monitor(&selected, &monitors);
     if monitors.is_empty() {
         for window in &selected { report.skip(window, "noDestination"); }
@@ -205,7 +261,7 @@ pub(crate) fn plan_monitor_movement(
             for window in windows { report.skip(window, "outsideOperation"); }
         }
     }
-    MonitorMovementPlan { operation, monitors, windows: by_monitor, routes, report }
+    MonitorMovementPlan { operation, monitors, windows: by_monitor, routes, report, result }
 }
 
 fn run_movement(app: &tauri::AppHandle, action: Action) {
@@ -213,7 +269,9 @@ fn run_movement(app: &tauri::AppHandle, action: Action) {
     let active = crate::monitor::get_active_monitor_index(&monitors);
     let config = crate::config::load_config();
     let plan = plan_monitor_movement(action, get_target_windows(), monitors, active, &config, crate::pin::is_pinned);
-    plan.apply(&app.state::<HistoryState>());
+    let operation = plan.operation;
+    let result = plan.apply(&app.state::<HistoryState>());
+    crate::tray::show_movement_result(app, result.tooltip(operation));
 }
 
 pub fn handle_rotate(app: &tauri::AppHandle, clockwise: bool) {
@@ -236,6 +294,7 @@ pub fn handle_undo(app: &tauri::AppHandle) {
     tracing::info!("Exec [handle_undo]");
     let history_state = app.state::<HistoryState>();
     restore_last_move(&history_state);
+    crate::tray::show_movement_result(app, None);
 }
 
 pub(crate) fn restore_last_move(history_state: &HistoryState) {
@@ -323,7 +382,7 @@ mod tests {
             WindowBuilder::new(6).rect(0, 20, 640, 700).build(),
         ];
         let rules = crate::rule::parse_rules(&config.exclusion_rules);
-        let selected = select_movable_windows(samples, &rules, |hwnd| hwnd == 4, &mut PlacementPlan::default());
+        let selected = select_movable_windows(samples, &rules, |hwnd| hwnd == 4, &mut PlacementPlan::default(), |_, _| {});
         assert_eq!(selected.iter().map(|window| window.hwnd).collect::<Vec<_>>(), [1, 2, 3, 6]);
         let by_monitor = group_windows_by_monitor(&selected, &monitors);
         let ids = |index: usize| by_monitor[index].iter().map(|window| window.hwnd).collect::<Vec<_>>();
@@ -431,19 +490,21 @@ mod tests {
         let windows = [first.0, second.0].into_iter().zip(&originals).map(|(hwnd, rect)| {
             WindowBuilder::new(hwnd.0).rect(rect.left, rect.top, rect.right, rect.bottom).build()
         }).collect::<Vec<_>>();
-        let by_monitor = group_windows_by_monitor(&windows, &monitors);
         let history = HistoryState::new();
-        let (primary, secondary) = swap_pair(&monitors, None, 2).unwrap();
-        for (routes, expected_x) in [
-            (rotate_routes(&monitors, None, true), [-13900, -15800]),
-            (vec![(primary, secondary), (secondary, primary)], [-13900, -15800]),
-            (vec![(0, escape_destination(&monitors, 0).unwrap())], [-13900, -13800]),
-            (gather_routes(2, 0).collect(), [-15900, -15800]),
+        for (action, expected_x, count) in [
+            (Action::Rotate { clockwise: true }, [-13900, -15800], 2),
+            (Action::Swap { target: 2 }, [-13900, -15800], 2),
+            (Action::Escape, [-13900, -13800], 1),
+            (Action::Gather, [-15900, -15800], 1),
         ] {
-            history.push("巡回移動", windows.iter().map(|window| {
-                MoveAction::new(window.hwnd, window.rect.clone(), window.rect.clone())
-            }).collect());
-            move_between(&by_monitor, &monitors, routes);
+            let plan = plan_monitor_movement(
+                action, windows.clone(), monitors.to_vec(), Some(0), &AppConfig::default(), |_| false,
+            );
+            let operation = plan.operation;
+            let result = plan.apply(&history);
+            assert_eq!(result.moved, count);
+            assert_eq!(result.tooltip(operation), None);
+            assert_eq!(history.latest(), Some((operation, count)));
             let after = [read(first.0), read(second.0)];
             assert_eq!(after.each_ref().map(|rect| rect.left), expected_x);
             assert_eq!(after.each_ref().map(|rect| (rect.top, rect.size())),
@@ -452,6 +513,30 @@ mod tests {
             assert_eq!([read(first.0), read(second.0)], originals);
             assert!(history.pop().is_none());
         }
+    }
+
+    #[test]
+    fn tooltip_counts_only_source_exclusions_and_distinguishes_failed_moves() {
+        let config = AppConfig {
+            exclusion_rules: r#"{"type":"rule","conditions":[{"field":"process_name","operator":"equals","value":"blocked.exe"}]}"#.into(),
+            ..AppConfig::default()
+        };
+        let windows = vec![
+            WindowBuilder::new(1).title("機密").build(),
+            WindowBuilder::new(2).process("blocked.exe").build(),
+            WindowBuilder::new(3).rect(2000, 50, 2400, 300).build(),
+        ];
+        let history = HistoryState::new();
+        let plan = plan_monitor_movement(Action::Escape, windows, dual_setup(), Some(0), &config, |id| id != 2);
+        let mut result = plan.apply(&history);
+        assert_eq!(result.tooltip("一斉退避").unwrap(), "ChuwitchWindow\n一斉退避・0件移動\nピン留め 1件／除外設定 1件");
+        assert!(history.latest().is_none());
+        result.record_destination(Some(0), 1);
+        result.record_destination(None, 1);
+        result.record_destination(None, 0);
+        assert!(result.tooltip("一斉退避").unwrap().ends_with("移動失敗 1件／位置未確認 2件"));
+        let single = plan_monitor_movement(Action::Gather, vec![], vec![monitor_1920("M1", 0)], Some(0), &config, |_| false);
+        assert_eq!(single.apply(&history).tooltip("一極集中").unwrap(), "ChuwitchWindow\n一極集中・移動先なし");
     }
 
     #[test]

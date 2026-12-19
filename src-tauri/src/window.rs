@@ -57,6 +57,12 @@ pub(crate) fn window_process_id(hwnd: HWND) -> u32 {
     pid
 }
 
+pub(crate) fn read_rectangle(hwnd: HWND) -> Option<MonitorRect> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some(rect.into())
+}
+
 pub(crate) fn visible_frame(hwnd: HWND) -> Option<MonitorRect> {
     let mut rect = RECT::default();
     unsafe {

@@ -4,6 +4,18 @@ use tauri::{
     AppHandle, Manager,
 };
 
+const TRAY_ID: &str = "chuwitchwindow";
+const DEFAULT_TOOLTIP: &str = "ウィンドウ入れ替えツール (ChuwitchWindow)";
+
+pub(crate) fn show_movement_result(app: &AppHandle, message: Option<String>) {
+    if let Some(icon) = app.tray_by_id(TRAY_ID) {
+        let text = message.as_deref().unwrap_or(DEFAULT_TOOLTIP);
+        if let Err(error) = icon.set_tooltip(Some(text)) {
+            tracing::warn!("移動結果の表示に失敗しました: {error}");
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TrayAction {
     Undo,
@@ -110,8 +122,8 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
     let icon = app.default_window_icon().cloned().unwrap();
 
-    let _tray = TrayIconBuilder::new()
-        .tooltip("ウィンドウ入れ替えツール (ChuwitchWindow)")
+    let _tray = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip(DEFAULT_TOOLTIP)
         .icon(icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
