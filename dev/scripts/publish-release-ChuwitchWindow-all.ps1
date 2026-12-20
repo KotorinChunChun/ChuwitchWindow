@@ -58,7 +58,7 @@ else {
 # インストーラー (NSIS)
 # Tauri v2 のデフォルト出力先: src-tauri/target/release/bundle/nsis/ChuwitchWindow_<version>_x64-setup.exe
 $installerPath = "src-tauri/target/release/bundle/nsis/ChuwitchWindow_$($version)_x64-setup.exe"
-$setupDestPath = "release/ChuwitchWindow_v$($version)_Setup.exe"
+$setupDestPath = "release/ChuwitchWindow-Standalone-$version-Setup.exe"
 if (Test-Path $installerPath) {
     Copy-Item $installerPath $setupDestPath
 }
@@ -101,6 +101,7 @@ if ($ghAvailable) {
     Write-Host "GitHub CLI の状態とリリースの存在を確認中..." -ForegroundColor Cyan
     $tagName = "v$version"
     
+    $setupAsset = "$setupDestPath#単体版 — $(Split-Path $setupDestPath -Leaf)"
     # 既存のリリースがあるか確認
     $null = gh release view $tagName 2>&1
     $releaseExists = ($LASTEXITCODE -eq 0)
@@ -110,7 +111,7 @@ if ($ghAvailable) {
         $overwrite = Read-Host "既存のリリースのファイルを上書きして更新しますか？ (y/N)"
         if ($overwrite -match '^[Yy]$') {
             Write-Host "アセットを上書きアップロード中..." -ForegroundColor Yellow
-            gh release upload $tagName $zipFile $setupDestPath --clobber
+            gh release upload $tagName $zipFile $setupAsset --clobber
             if ($LASTEXITCODE -eq 0) {
                 Write-Host "GitHub リリースアセットを正常に更新しました: $tagName" -ForegroundColor Green
             }
@@ -126,7 +127,7 @@ if ($ghAvailable) {
     }
     else {
         Write-Host "新規リリースを作成中..." -ForegroundColor Yellow
-        gh release create $tagName $zipFile $setupDestPath --title "Release $tagName" --notes "Automated release for $tagName"
+        gh release create $tagName $zipFile $setupAsset --title "Release $tagName" --notes "Automated release for $tagName"
         if ($LASTEXITCODE -eq 0) {
             Write-Host "GitHub リリースを正常に作成しました: $tagName" -ForegroundColor Green
         }
