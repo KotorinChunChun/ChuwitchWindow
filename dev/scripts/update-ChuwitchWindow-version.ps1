@@ -16,7 +16,16 @@ Write-Host "Date: $Today" -ForegroundColor Cyan
 # 1. Cargo.toml
 $CargoFile = "$RootDir\src-tauri\Cargo.toml"
 if (Test-Path $CargoFile) {
-    (Get-Content $CargoFile) -replace '^version = "[^"]+"', "version = `"$NewVersion`"" | Set-Content $CargoFile
+    $inPackage = $false
+    $lines = foreach ($line in Get-Content -LiteralPath $CargoFile) {
+        if ($line -match '^\[') { $inPackage = $line -eq '[package]' }
+        if ($inPackage) {
+            $line -replace '^version = "[^"]+"', "version = `"$NewVersion`""
+        } else {
+            $line
+        }
+    }
+    $lines | Set-Content -LiteralPath $CargoFile
     Write-Host "Updated: src-tauri\Cargo.toml"
 }
 

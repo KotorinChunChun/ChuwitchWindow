@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { AppConfig } from "../types";
 import { DialogKind } from "./CustomDialog";
 import { ShieldAlert, Keyboard } from "lucide-react";
@@ -23,9 +23,13 @@ export function SettingsPanel({
     const [isPathRegistered, setIsPathRegistered] = useState(false);
     const [autostartConflictPath, setAutostartConflictPath] = useState<string | null>(null);
 
-    const checkPathAndAutostart = async (currentConfig: AppConfig) => {
+    const [registeredStartup, setRegisteredStartup] = useState<boolean | null>(null);
+    const startupCheck = useRef(0);
+    const checkPathAndAutostart = async () => {
+        const request = ++startupCheck.current;
         try {
             const isPathReg = await invoke<boolean>("check_path_registered_cmd");
+            if (request !== startupCheck.current) return;
             setIsPathRegistered(isPathReg);
 
             // Check actual autostart registration
@@ -35,30 +39,11 @@ export function SettingsPanel({
                 registered_path: string | null;
             }>("check_autostart_registered_cmd");
 
-            let needUpdate = false;
-            let newRunOnStartup = currentConfig.run_on_startup;
-
-            if (autoStatus.is_registered && !autoStatus.is_same_path) {
-                setAutostartConflictPath(autoStatus.registered_path);
-                if (currentConfig.run_on_startup) {
-                    newRunOnStartup = false;
-                    needUpdate = true;
-                }
-            } else {
-                setAutostartConflictPath(null);
-                if (!autoStatus.is_registered && currentConfig.run_on_startup) {
-                    newRunOnStartup = false;
-                    needUpdate = true;
-                } else if (autoStatus.is_registered && autoStatus.is_same_path && !currentConfig.run_on_startup) {
-                    newRunOnStartup = true;
-                    needUpdate = true;
-                }
-            }
-
-            if (needUpdate) {
-                onChange({ ...currentConfig, run_on_startup: newRunOnStartup });
-            }
-            return { autoStatus, wasUpdated: needUpdate, newRunOnStartup };
+            if (request !== startupCheck.current) return;
+            // 別の場所で試験起動しても、照会だけで保存設定を変更しない。
+            setRegisteredStartup(autoStatus.is_registered && autoStatus.is_same_path);
+            setAutostartConflictPath(autoStatus.is_registered && !autoStatus.is_same_path
+                ? autoStatus.registered_path : null);
         } catch (e) {
             console.error(e);
             return null;
@@ -66,7 +51,7 @@ export function SettingsPanel({
     };
 
     useEffect(() => {
-        checkPathAndAutostart(config);
+        checkPathAndAutostart();
         // Only run on mount or when admin status changes.
         // We handle explicit toggle via onChange elsewhere.
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -82,7 +67,8 @@ export function SettingsPanel({
             onChange(nextConfig);
 
             // 登録完了後に実際の状態を再確認
-            await checkPathAndAutostart(nextConfig);
+            setRegisteredStartup(newValue);
+            await checkPathAndAutostart();
 
             if (newValue) {
                 await onShowDialog("完了", "自動起動を登録しました。", "success");
@@ -92,7 +78,7 @@ export function SettingsPanel({
         } catch (e) {
             // 失敗した場合でも実際の状態を確認して同期する
             console.error("自動起動の設定に失敗:", e);
-            await checkPathAndAutostart(config);
+            await checkPathAndAutostart();
             await onShowDialog("エラー", `自動起動の${newValue ? "登録" : "解除"}に失敗しました。\n\n${e}`, "error");
         }
     };
@@ -118,7 +104,7 @@ export function SettingsPanel({
                             <ToggleOption
                                 label="PC起動時に自動実行 (スタートアップ)"
                                 description="Schtasks（タスクスケジューラ）を用いてログイン時に自動実行します"
-                                checked={config.run_on_startup}
+                                checked={registeredStartup ?? config.run_on_startup}
                                 disabled={!isAdmin}
                                 onChange={handleRunOnStartupToggle}
                             />
@@ -130,7 +116,7 @@ export function SettingsPanel({
                                 </div>
                             )}
 
-                            {!isAdmin && config.run_on_startup && (
+                            {!isAdmin && (registeredStartup ?? config.run_on_startup) && (
                                 <div className="flex items-start p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg text-amber-200 text-base">
                                     <ShieldAlert className="w-6 h-6 mr-3 flex-shrink-0 text-amber-500" />
                                     <p>スタートアップの登録・解除には管理者権限が必要です。下のボタンから再起動してください。</p>

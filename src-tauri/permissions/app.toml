@@ -8,6 +8,7 @@ commands.allow = [
     "is_user_an_admin",
     "restart_as_admin",
     "sync_admin_startup",
+    "check_autostart_registered_cmd",
     "get_all_monitors_cmd",
     "rotation_routes_cmd",
     "trigger_action",

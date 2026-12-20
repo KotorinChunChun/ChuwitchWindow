@@ -61,12 +61,13 @@ fn main() {
         .setup(|app| {
             let data = app.state::<Preview>().root.join("webview");
             tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
-                .title("撮影用 - ChuwitchWindow - ver 0.2.1")
+                .title(format!("撮影用 - ChuwitchWindow - ver {}", env!("CARGO_PKG_VERSION")))
                 .data_directory(data).inner_size(1200.0, 760.0).build()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![get_config, save_config, is_user_an_admin,
-            get_all_monitors_cmd, get_window_list_cmd, check_path_registered_cmd,
+            get_all_monitors_cmd, chuwitchwindow::commands::rotation_routes_cmd,
+            get_window_list_cmd, check_path_registered_cmd,
             check_autostart_registered_cmd, check_hotkey_conflict_cmd, set_recording_state_cmd,
             js_debug_log, get_app_logs_cmd])
         .run(context).expect("撮影画面を開けませんでした");

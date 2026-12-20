@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(tray_fixture)");
     tauri_build::build();
     // Tauri標準のアプリ資源はCargo exampleに伝播しないため、撮影ランナーにも
     // TaskDialogIndirectを提供するCommon Controls v6を明示する。

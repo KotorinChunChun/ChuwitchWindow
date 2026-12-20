@@ -89,6 +89,18 @@ it("設定画面から隔離した自動起動とPATHを登録・解除して表
     expect(path).toBe(false);
 });
 
+it("別の実行ファイルの自動起動登録を表示しても設定を上書きしない", async () => {
+    const onChange = vi.fn();
+    vi.mocked(invoke).mockImplementation(async (command) => command === "check_autostart_registered_cmd"
+        ? { is_registered: true, is_same_path: false, registered_path: "fixture.exe" } : false);
+    render(<SettingsPanel config={createConfig({ run_on_startup: true })} isAdmin={false}
+        onChange={onChange} onResetConfig={vi.fn()} onShowDialog={vi.fn()} />);
+    await screen.findByText(/fixture\.exe/);
+    expect(screen.getByRole("switch", { name: /PC起動時に自動実行/ })).not.toBeChecked();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("sync_admin_startup", expect.anything());
+});
+
 it("設定画面から昇格・入出力・初期化を適切なコマンドへ渡す", async () => {
     const onChange = vi.fn();
     const onReset = vi.fn();

@@ -516,6 +516,93 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "物理モニター2台以上とデスクトップの占有が必要"]
+    fn physical_displays_move_only_fixture_and_undo() {
+        physical_fixture(get_all_monitors(), |history, _| restore_last_move(history));
+    }
+
+    // トレイには Common Controls v6 が必要。専用の試験用EXEだけでリンクする。
+    #[cfg(tray_fixture)]
+    #[test]
+    #[ignore = "実トレイの「元に戻す」を選択する対話試験。デスクトップの占有が必要"]
+    fn physical_displays_tray_undo() {
+        let mut screens = get_all_monitors();
+        if screens.len() == 1 {
+            // 1画面でのトレイ試験は左右に分割した仮想領域を使う。実機間移動とは別に判定する。
+            let area = screens[0].work_area.clone();
+            let middle = area.left + area.size().0 / 2;
+            screens = dual_setup();
+            for (i, monitor) in screens.iter_mut().enumerate() {
+                let mut half = area.clone();
+                if i == 0 { half.right = middle; } else { half.left = middle; }
+                monitor.monitor_area = half.clone();
+                monitor.work_area = half;
+            }
+            println!("トレイ試験は実画面1台の左右に仮想領域を配置");
+        }
+        physical_fixture(screens, run_tray_fixture);
+    }
+
+    fn physical_fixture(screens: Vec<crate::monitor::MonitorInfo>, undo: impl FnOnce(&HistoryState, Option<String>)) {
+        use crate::window::read_rectangle;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE, WS_OVERLAPPEDWINDOW};
+
+        assert!(screens.len() >= 2);
+        let source = &screens[0].work_area;
+        let moving = test_window(WS_OVERLAPPEDWINDOW, source.left + 50, source.top + 50);
+        let pinned = test_window(WS_OVERLAPPEDWINDOW, source.left + 90, source.top + 120);
+        let fixtures = [moving.0, pinned.0];
+        for hwnd in fixtures {
+            unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
+        let before = fixtures.map(|hwnd| read_rectangle(hwnd).unwrap());
+        let windows = fixtures.iter().zip(&before).map(|(hwnd, area)| {
+            assert_eq!(owning_monitor_index(area, &screens), Some(0));
+            WindowBuilder::new(hwnd.0).rect(area.left, area.top, area.right, area.bottom).build()
+        }).collect();
+        let plan = plan_monitor_movement(
+            Action::Gather, windows, screens.clone(), Some(1), &AppConfig::default(),
+            |handle| handle == pinned.0.0,
+        );
+        let history = HistoryState::new();
+        let result = plan.apply(&history);
+        assert_eq!(result.tooltip("一極集中").unwrap(), "ChuwitchWindow\n一極集中・1件移動\nピン留め 1件");
+        assert_eq!(owning_monitor_index(&read_rectangle(moving.0).unwrap(), &screens), Some(1));
+        assert_eq!(read_rectangle(pinned.0).unwrap(), before[1]);
+        assert_eq!(history.latest(), Some(("一極集中", 1)));
+        undo(&history, result.tooltip("一極集中"));
+        assert_eq!(fixtures.map(|hwnd| read_rectangle(hwnd).unwrap()), before);
+        println!("対象領域{}件、専用窓1件移動・1件固定、Undo後の座標と寸法が一致", screens.len());
+    }
+
+    #[cfg(tray_fixture)]
+    fn run_tray_fixture(history: &HistoryState, tooltip: Option<String>) {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(history.clone())
+            .setup(move |app| {
+                crate::tray::setup_tray_with_hotkey(app.handle(), "Ctrl+U".into())?;
+                crate::tray::show_movement_result(app.handle(), tooltip);
+                Ok(())
+            })
+            .build(tauri::generate_context!()).unwrap();
+        let handle = app.handle().clone();
+        let check = history.clone();
+        std::thread::spawn(move || {
+            for _ in 0..450 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if check.latest().is_none() {
+                    handle.exit(0);
+                    return;
+                }
+            }
+            handle.exit(1);
+        });
+        assert_eq!(app.run_return(|_, _| {}), 0);
+        assert!(history.latest().is_none());
+    }
+
+    #[test]
     fn tooltip_counts_only_source_exclusions_and_distinguishes_failed_moves() {
         let config = AppConfig {
             exclusion_rules: r#"{"type":"rule","conditions":[{"field":"process_name","operator":"equals","value":"blocked.exe"}]}"#.into(),

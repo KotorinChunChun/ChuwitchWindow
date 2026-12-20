@@ -101,6 +101,10 @@ pub fn update_undo_hotkey(app: &AppHandle, hotkey: &str) {
 }
 
 pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    setup_tray_with_hotkey(app, crate::config::load_config().undo_hotkey)
+}
+
+pub(crate) fn setup_tray_with_hotkey(app: &AppHandle, hotkey: String) -> Result<(), Box<dyn std::error::Error>> {
     let undo = MenuItem::with_id(app, "undo", "元に戻す", false, None::<&str>)?;
     let settings_i =
         MenuItem::with_id(app, "settings", "ChuwitchWindowの設定", true, None::<&str>)?;
@@ -110,7 +114,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let menu = Menu::with_items(app, &[&undo, &settings_i, &restart_i, &quit_i])?;
     app.manage(UndoMenu {
         item: undo,
-        hotkey: std::sync::Mutex::new(crate::config::load_config().undo_hotkey),
+        hotkey: std::sync::Mutex::new(hotkey),
     });
     let handle = app.clone();
     app.state::<crate::history::HistoryState>().on_change(move || {
